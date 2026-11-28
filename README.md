@@ -69,6 +69,7 @@ Append `-c configs/snippets/lite_raster_chunk_backward.yaml` to select `backward
 For auxiliary AbsGrad sampling, the warp backward takes the candidate mask from the screen-space points. Each tile replays the occlusion needed by its candidates and accumulates absolute screen-position derivatives only for those candidates. A loss applied only to RGB selects the RGB backward specialization even when the forward returned additional maps.
 
 * `project(pre, means, scales, quats, ...)` takes the v1 camera tuple (world-to-camera matrix, intrinsics, image size, camera center) and returns the v1 projection tuple, an optional RaDe plane, and an optional RaDe normal.
+* `depth_to_normal(depth, intrinsics)` converts FP32 CUDA camera Z `[H,W]` to camera-space normals `[H,W,3]` with a zero border. It accepts fixed zero-skew pinhole intrinsics `[3,3]` and provides first-order depth gradients.
 * `rasterize(..., flags=Mode.ALPHA, backward_impl="warp")` returns a fixed `RasterResult` with contiguous CHW images and optional per-Gaussian hit flags. Colors and normals have separate inputs. Unrequested outputs are `None`. `backward_impl="pixel"` selects the reference backward.
 * `sh_color(degree, dirs, dc, rest=None, visible=None)` evaluates SH degrees 0–4, adds 0.5 and clamps the result to nonnegative RGB.
 

@@ -68,6 +68,8 @@ def library(source, cc, channels=0, flags=0):
     elif source == "tile_loss":
         lib.tile_loss.argtypes = [ct.POINTER(P), ct.c_int, ct.c_int, ct.c_int, ct.c_int, ct.c_int,
                                   ct.c_float, ct.c_float, ct.c_bool, P]
+    elif source == "depth_normal":
+        lib.launch_depth_normal.argtypes = [P, P, P, ct.c_int, ct.c_int, P, P]
     elif source == "cluster_adam":
         lib.cluster_adam.argtypes = [P] * 5 + [ct.c_int64, ct.c_int64, ct.c_int, ct.c_bool] + [ct.c_float] * 4 + [P]
     elif source in ("cluster_cull", "cluster_bounds"):

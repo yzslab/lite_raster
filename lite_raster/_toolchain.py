@@ -27,7 +27,7 @@ _INCLUDES = {
     "joint_loss": ("rgb_error.cuh",),
     "cluster_preprocess": ("sh_color.cu", "adam.cuh", "projection_api.h"),
     "cluster_bounds": ("cluster_cull.cu",),
-    "cluster_cull": (), "cluster_adam": ("adam.cuh", "projection_api.h"), "sh_color": (),
+    "cluster_cull": (), "cluster_adam": ("adam.cuh", "projection_api.h"), "sh_color": (), "depth_normal": (),
 }
 
 
@@ -147,6 +147,8 @@ def compiled_path(source, cc, channels=0, flags=0):
     digest.update(_version(str(host)))
     if source in ("fused_projection", "intersections", "joint_loss"):
         options.append("--use_fast_math")
+    if source == "depth_normal":
+        options.append("--fmad=false")
     if source == "fused_projection":
         glm = _glm_include()
         digest.update((glm / "glm/detail/setup.hpp").read_bytes())
