@@ -22,6 +22,8 @@ class Args(ct.Structure):
         ("width", ct.c_int),
         ("height", ct.c_int),
         ("count", ct.c_int),
+        ("max_transmittance", P),
+        ("blend_weight", P),
     ]
 
 
@@ -65,6 +67,8 @@ def library(source, cc, channels=0, flags=0):
         lib.encode_offsets.argtypes = [P, ct.c_int, P, ct.c_int, P]
     elif source == "joint_loss":
         lib.joint_loss.argtypes = [ct.POINTER(P), ct.c_int, ct.c_int, ct.c_int, ct.c_float, ct.c_float, ct.c_bool, P]
+    elif source == "rgb_removal":
+        lib.rgb_removal.argtypes = [P] * 9 + [ct.c_int] * 4 + [P]
     elif source == "tile_loss":
         lib.tile_loss.argtypes = [ct.POINTER(P), ct.c_int, ct.c_int, ct.c_int, ct.c_int, ct.c_int,
                                   ct.c_float, ct.c_float, ct.c_bool, P]

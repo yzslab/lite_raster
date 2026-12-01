@@ -11,6 +11,7 @@ constexpr unsigned All = 0xffffffffu;
 constexpr int Batch = 32;
 constexpr int Chunks = 8;
 constexpr int Warps = 4;
+constexpr int ImageFlags = FLAGS & ~(MaxTransmittance | BlendWeight);
 
 struct SplatData {
     float2 xy;
@@ -32,6 +33,36 @@ __device__ float warp_sum(float x) {
         x += __shfl_down_sync(All, x, shift);
     return x;
 }
+
+template <bool MaxT, bool Weight> struct BlendStats {
+    float max_t = 0.f, weight = 0.f;
+
+    __device__ void visit(float t, float w) {
+        if constexpr (MaxT)
+            max_t = fmaxf(max_t, t);
+        if constexpr (Weight)
+            weight += w;
+    }
+
+    __device__ void flush(const Args &a, int id) {
+        if constexpr (MaxT) {
+#pragma unroll
+            for (int shift = 16; shift > 0; shift >>= 1)
+                max_t = fmaxf(max_t, __shfl_down_sync(All, max_t, shift));
+            if (threadIdx.x == 0 && max_t > 0.f) {
+                // Positive float bits are ordered as unsigned ints. Limit
+                // rounding overshoot from reconstructing T in reverse.
+                atomicMax(reinterpret_cast<unsigned *>(a.max_transmittance + id),
+                          __float_as_uint(fminf(max_t, 1.f)));
+            }
+        }
+        if constexpr (Weight) {
+            weight = warp_sum(weight);
+            if (threadIdx.x == 0 && weight > 0.f)
+                atomicAdd(a.blend_weight + id, weight);
+        }
+    }
+};
 
 __device__ float sigma_at(float3 q, float dx, float dy) {
     float yy = __fmul_rn(__fmul_rn(q.z, dy), dy);
@@ -59,7 +90,7 @@ __device__ bool intersects(const SplatData &s, float opacity_bound, float x, flo
     return !(lower > slack && opacity_bound * __expf(slack - lower) < .99999f / 255.f);
 }
 
-template <bool Abs, bool Moments> struct RgbReplay {
+template <bool Abs, bool Moments, bool MaxT, bool Weight> struct RgbReplay {
     static constexpr bool hard = false;
     struct Pixels {
         float trans[256], suffix[256], upstream[3][256];
@@ -87,12 +118,14 @@ template <bool Abs, bool Moments> struct RgbReplay {
     float scalars[6] = {};
     float color[3] = {}, abs_x = 0.f, abs_y = 0.f;
     float xx = 0.f, xy_cross = 0.f, yy = 0.f, samples = 0.f;
+    BlendStats<MaxT, Weight> blend_stats;
 
     __device__ void visit(const Args &, Pixels &tile, const SplatData &s, int k, int idx, float dx, float dy) {
         float sigma = sigma_at(s.q, dx, dy);
         float fall = __expf(-sigma), raw = s.opacity * fall, alpha = fminf(.999f, raw);
         if (sigma >= 0.f && alpha >= 1.f / 255.f) {
             float ra = 1.f / (1.f - alpha), t = tile.trans[k] * ra, w = t * alpha;
+            blend_stats.visit(t, w);
             float vx = tile.upstream[0][k], vy = tile.upstream[1][k],
                   vz = tile.upstream[2][k];
             float dot = fmaf(vz, s.rgb.z, fmaf(vy, s.rgb.y, vx * s.rgb.x));
@@ -137,6 +170,7 @@ template <bool Abs, bool Moments> struct RgbReplay {
     }
 
     __device__ void flush(const Args &a, const Pixels &, const SplatData &s) {
+        blend_stats.flush(a, s.id);
         int lane = threadIdx.x;
 #pragma unroll
         for (int j = 0; j < 6; ++j)
@@ -277,9 +311,10 @@ template <typename Replay> __global__ void backward(Args a) {
     }
 }
 
-template <bool Abs, bool Moments>
-using Replay = std::conditional_t<CHANNELS == 3 && FLAGS == 0, RgbReplay<Abs, Moments>,
-                                  MapReplay<CHANNELS, FLAGS, Abs, Moments>>;
+template <bool Abs, bool Moments, bool MaxT = (FLAGS & MaxTransmittance) != 0,
+          bool Weight = (FLAGS & BlendWeight) != 0>
+using Replay = std::conditional_t<CHANNELS == 3 && ImageFlags == 0, RgbReplay<Abs, Moments, MaxT, Weight>,
+                                  MapReplay<CHANNELS, ImageFlags, Abs, Moments, MaxT, Weight>>;
 
 template <bool Moments> void launch_chunks(const Args *a, cudaStream_t stream) {
     dim3 grid((a->width + 15) / 16, (a->height + 15) / 16), block(32, Warps);

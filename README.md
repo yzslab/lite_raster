@@ -71,6 +71,7 @@ For auxiliary AbsGrad sampling, the warp backward takes the candidate mask from 
 * `project(pre, means, scales, quats, ...)` takes the v1 camera tuple (world-to-camera matrix, intrinsics, image size, camera center) and returns the v1 projection tuple, an optional RaDe plane, and an optional RaDe normal.
 * `depth_to_normal(depth, intrinsics)` converts FP32 CUDA camera Z `[H,W]` to camera-space normals `[H,W,3]` with a zero border. It accepts fixed zero-skew pinhole intrinsics `[3,3]` and provides first-order depth gradients.
 * `rasterize(..., flags=Mode.ALPHA, backward_impl="warp")` returns a fixed `RasterResult` with contiguous CHW images and optional per-Gaussian hit flags. Colors and normals have separate inputs. Unrequested outputs are `None`. `backward_impl="pixel"` selects the reference backward.
+* Full chunk backward supports `compute_max_transmittance=True` and `compute_blend_weight=True` independently. Pass them to `rasterize` or set them on the input `xy` tensor before backward. Afterward `xy.max_transmittance` contains the maximum pre-blend transmittance and `xy.blend_weight` contains the sum of `alpha * T` over contributing pixels, one value per projected Gaussian. Repeated backwards on the same `xy` merge by max and sum respectively. Clear the attributes to collect a new batch on that tensor.
 * `sh_color(degree, dirs, dc, rest=None, visible=None)` evaluates SH degrees 0–4, adds 0.5 and clamps the result to nonnegative RGB.
 
 ### Optimized clustered training in Improved-GS

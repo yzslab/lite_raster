@@ -15,6 +15,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent / "csrc"
 RASTER_LIBRARIES = ("raster", "warp_backward", "chunk_backward")
+CHUNK_MAX_TRANSMITTANCE = 1 << 11
+CHUNK_BLEND_WEIGHT = 1 << 12
 _LOCK_WAIT_SECONDS = 60
 # Local includes that affect each translation unit. Some .cu files are included as headers.
 _INCLUDES = {
@@ -25,6 +27,7 @@ _INCLUDES = {
     "intersections": ("tile_intersections.cuh", "projection_api.h"),
     "tile_loss": ("rgb_error.cuh",),
     "joint_loss": ("rgb_error.cuh",),
+    "rgb_removal": (),
     "cluster_preprocess": ("sh_color.cu", "adam.cuh", "projection_api.h"),
     "cluster_bounds": ("cluster_cull.cu",),
     "cluster_cull": (), "cluster_adam": ("adam.cuh", "projection_api.h"), "sh_color": (), "depth_normal": (),
@@ -124,7 +127,8 @@ def compiled_path(source, cc, channels=0, flags=0):
     if source not in _INCLUDES:
         raise ValueError(f"Unknown lite_raster operation: {source}")
     if source in RASTER_LIBRARIES:
-        if not 0 <= channels <= 513 or not 0 <= flags < 2048:
+        max_flags = 2 * CHUNK_BLEND_WEIGHT if source == "chunk_backward" else CHUNK_MAX_TRANSMITTANCE
+        if not 0 <= channels <= 513 or not 0 <= flags < max_flags:
             raise ValueError(f"Unsupported raster specialization: channels={channels}, flags={flags}")
     elif source in ("joint_loss", "tile_loss"):
         if flags not in (0, 1, 2):

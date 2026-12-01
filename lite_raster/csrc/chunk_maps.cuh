@@ -9,7 +9,7 @@ __device__ void warp_add(float *dst, float value) {
         atomicAdd(dst, value);
 }
 
-template <int D, int F, bool Abs, bool Moments> struct MapReplay {
+template <int D, int F, bool Abs, bool Moments, bool MaxT, bool Weight> struct MapReplay {
     static constexpr bool hard = F & (Hard | HardDepth | ReturnHardAlpha);
     static constexpr bool depth = F & (Inverse | Expected | Median | Hard | HardDepth);
     static constexpr bool plane_depth = depth && (F & Rade);
@@ -94,6 +94,7 @@ template <int D, int F, bool Abs, bool Moments> struct MapReplay {
     float3 conic = {}, dz_sum = {}, dn_sum = {};
     float opacity = 0.f, stats[6] = {};
     float colors[D && !wide ? D : 1] = {}, weights[wide ? Chunks : 1] = {};
+    BlendStats<MaxT, Weight> blend_stats;
 
     __device__ void visit(const Args &a, Pixels &p, const SplatData &s, int k, int idx, float dx, float dy) {
         const float sigma = sigma_at(s.q, dx, dy);
@@ -122,6 +123,7 @@ template <int D, int F, bool Abs, bool Moments> struct MapReplay {
             const float ra = 1.f / (1.f - alpha);
             p.trans[k] *= ra;
             const float w = p.trans[k] * alpha;
+            blend_stats.visit(p.trans[k], w);
             float dot = 0.f;
             for (int c = 0; c < D; ++c) {
                 float dc;
@@ -227,6 +229,7 @@ template <int D, int F, bool Abs, bool Moments> struct MapReplay {
     }
 
     __device__ void flush(const Args &a, const Pixels &p, const SplatData &s) {
+        blend_stats.flush(a, s.id);
         warp_add(static_cast<float *>(a.din[XY]) + 2 * s.id, xy.x);
         warp_add(static_cast<float *>(a.din[XY]) + 2 * s.id + 1, xy.y);
         warp_add(static_cast<float *>(a.din[Opacity]) + s.id, opacity);

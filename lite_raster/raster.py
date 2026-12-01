@@ -4,6 +4,7 @@ from typing import NamedTuple
 
 import torch
 
+from ._toolchain import CHUNK_BLEND_WEIGHT, CHUNK_MAX_TRANSMITTANCE
 from .backend import Args, P, check_launch, gpu_cc, library, pointer
 
 
@@ -41,7 +42,8 @@ class RasterResult(NamedTuple):
     hit: torch.Tensor | None
 
 
-def _run(inputs, outputs, cache, spec, upstream=(), grads=(), absolute=None, moments=None, candidates=None):
+def _run(inputs, outputs, cache, spec, upstream=(), grads=(), absolute=None, moments=None, candidates=None,
+         max_transmittance=None, blend_weight=None):
     width, height, flags, backward_impl = spec
     xy, colors = inputs[0], inputs[3]
     args = Args(
@@ -56,11 +58,18 @@ def _run(inputs, outputs, cache, spec, upstream=(), grads=(), absolute=None, mom
         width,
         height,
         inputs[-1].numel(),
+        pointer(max_transmittance),
+        pointer(blend_weight),
     )
     with torch.cuda.device(xy.device):
         source = _BACKWARD_SOURCES[backward_impl] if grads else "raster"
         channels = 0 if source == "chunk_backward" and upstream[0] is None else colors.shape[-1]
-        lib = library(source, gpu_cc(xy.device), channels, int(flags))
+        flags = int(flags) & _ALL_FLAGS
+        if max_transmittance is not None:
+            flags |= CHUNK_MAX_TRANSMITTANCE
+        if blend_weight is not None:
+            flags |= CHUNK_BLEND_WEIGHT
+        lib = library(source, gpu_cc(xy.device), channels, flags)
         check_launch(
             lib.launch(ct.byref(args), torch.cuda.current_stream().cuda_stream, bool(grads))
         )
@@ -114,12 +123,19 @@ class _Raster(torch.autograd.Function):
         xy = inputs[0]
         candidates = getattr(xy, "auxiliary_absgrad_candidates", None)
         collect_moments = getattr(xy, "compute_position_moments", False)
+        collect_max_t = (int(flags) & CHUNK_MAX_TRANSMITTANCE
+                         or getattr(xy, "compute_max_transmittance", False))
+        collect_weight = (int(flags) & CHUNK_BLEND_WEIGHT
+                          or getattr(xy, "compute_blend_weight", False))
+        flags = Mode(int(flags) & _ALL_FLAGS)
         if candidates is not None:
             if candidates.dtype != torch.bool or candidates.device != xy.device or candidates.shape != (len(xy),):
                 raise ValueError("Expected a boolean auxiliary candidate mask on the projection device")
             candidates = candidates.contiguous()
         abs_only = (candidates is not None and not collect_moments and impl != "pixel"
                     and inputs[3].shape[1] == 3)
+        if (collect_max_t or collect_weight) and (impl != "chunk" or abs_only):
+            raise ValueError("Blend statistics require full chunk backward")
         if abs_only:
             impl = "warp"
         grads = [None] * 8
@@ -153,8 +169,16 @@ class _Raster(torch.autograd.Function):
                 upstream.append(g)
         absolute = torch.zeros_like(xy) if getattr(xy, "lite_absgrad", False) or candidates is not None else None
         moments = xy.new_zeros((len(xy), 6)) if collect_moments else None
+        max_t = xy.new_zeros(len(xy)) if collect_max_t else None
+        weight = xy.new_zeros(len(xy)) if collect_weight else None
         _run(inputs, outputs, cache, (width, height, flags, impl), upstream, grads, absolute, moments,
-             candidates if abs_only else None)
+             candidates if abs_only else None, max_t, weight)
+        if max_t is not None:
+            previous = getattr(xy, "max_transmittance", None)
+            xy.max_transmittance = max_t if previous is None else torch.maximum(previous, max_t)
+        if weight is not None:
+            previous = getattr(xy, "blend_weight", None)
+            xy.blend_weight = weight if previous is None else previous + weight
         if absolute is not None:
             previous = getattr(xy, "absgrad", None)
             xy.absgrad = absolute if previous is None else previous + absolute
@@ -169,7 +193,7 @@ class _Raster(torch.autograd.Function):
 
 def rasterize(
     xy, conics, opacity, colors, z, planes, normals, background, K, offsets, ids, size, flags,
-    *, backward_impl="warp",
+    *, backward_impl="warp", compute_max_transmittance=False, compute_blend_weight=False,
 ) -> RasterResult:
     """Single pinhole view, 16-pixel tiles, float32.
 
@@ -180,6 +204,14 @@ def rasterize(
     "chunk" for chunk-scheduled gradients of all image outputs with optional
     AbsGrad and position moments. Candidate-only AbsGrad uses its dedicated
     warp kernel. All three share the forward pass.
+
+    Full chunk backward can attach either or both blend statistics to xy.
+    Set the corresponding keyword or set xy.compute_max_transmittance and
+    xy.compute_blend_weight before backward. The [N] outputs xy.max_transmittance
+    and xy.blend_weight are the max pre-blend T and sum of alpha * T over
+    contributing pixels, with zero for rows without a contribution. Shared
+    xy tensors merge by max and sum respectively. Clear the attributes before
+    using the same xy to collect statistics for a new batch.
     """
     w, h = size
     if backward_impl not in _BACKWARD_SOURCES:
@@ -189,6 +221,13 @@ def rasterize(
         raise ValueError("xy must be a contiguous CUDA float32 [N,2] tensor")
     if w <= 0 or h <= 0 or int(flags) & ~_ALL_FLAGS:
         raise ValueError("Invalid image size or output flags")
+    if backward_impl != "chunk" and (compute_max_transmittance or compute_blend_weight):
+        raise ValueError("Blend statistics require full chunk backward")
+    spec_flags = int(flags)
+    if compute_max_transmittance:
+        spec_flags |= CHUNK_MAX_TRANSMITTANCE
+    if compute_blend_weight:
+        spec_flags |= CHUNK_BLEND_WEIGHT
     if (
         offsets.shape not in [((h + 15) // 16, (w + 15) // 16), (1, (h + 15) // 16, (w + 15) // 16)]
         or ids.ndim != 1
@@ -227,6 +266,6 @@ def rasterize(
         feature(K, (3, 3)),
         offsets.contiguous(),
         ids.contiguous(),
-        (w, h, flags, backward_impl),
+        (w, h, spec_flags, backward_impl),
     )
     return RasterResult(*result)
