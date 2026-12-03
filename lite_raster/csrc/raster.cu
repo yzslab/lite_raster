@@ -15,16 +15,17 @@ __device__ inline void add(float *p, float value) {
 }
 __device__ inline float dot3(float3 a, float3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
 template <int D, int F, bool Back> __global__ void raster(Args a) {
+    camera_images<D>(a);
     constexpr bool inv = F & Inverse, hardInverse = F & Hard, hardZ = F & HardDepth, expz = F & Expected,
                    median = F & Median, normal = F & Normal, rade = F & Rade;
     constexpr bool hard = hardInverse || hardZ || (F & ReturnHardAlpha);
     constexpr bool depth = inv || hardInverse || hardZ || expz || median;
     const int x = blockIdx.x * 16 + threadIdx.x, y = blockIdx.y * 16 + threadIdx.y;
-    const int pixel = y * a.width + x, tile = blockIdx.y * gridDim.x + blockIdx.x;
+    const int pixel = y * a.width + x, tile = (blockIdx.z * gridDim.y + blockIdx.y) * gridDim.x + blockIdx.x;
     const int area = a.width * a.height;
     const bool inside = x < a.width && y < a.height;
     const int *offset = (int *)a.in[Offsets], *ids = (int *)a.in[Ids];
-    const int begin = offset[tile], end = tile + 1 == gridDim.x * gridDim.y ? a.count : offset[tile + 1];
+    const int begin = offset[tile], end = tile + 1 == gridDim.x * gridDim.y * gridDim.z ? a.count : offset[tile + 1];
     const float px = x + 0.5f, py = y + 0.5f;
     const float *Kmat = (float *)a.in[K];
     float ray_z = 1;
@@ -320,7 +321,7 @@ template <int D, int F, bool Back> __global__ void raster(Args a) {
         }
 }
 extern "C" int launch(Args *args, cudaStream_t stream, bool backward) {
-    dim3 blocks((args->width + 15) / 16, (args->height + 15) / 16), threads(16, 16);
+    dim3 blocks((args->width + 15) / 16, (args->height + 15) / 16, args->cameras), threads(16, 16);
     if (backward)
         raster<CHANNELS, FLAGS, true><<<blocks, threads, 0, stream>>>(*args);
     else

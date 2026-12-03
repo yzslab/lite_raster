@@ -1,6 +1,6 @@
 # lite_raster
 
-PyTorch operators for projecting, binning and alpha-blending FP32 Gaussians in a single pinhole view. The projection returns center Z for tile sorting and optional RaDe ray planes and camera-space normals. The rasterizer uses 16×16 tiles. The package generates the sorted intersection IDs and offsets on CUDA and can also consume a caller's tile lists.
+PyTorch operators for projecting, binning and alpha-blending FP32 Gaussians in one or more pinhole views. The projection returns center Z for tile sorting and optional RaDe ray planes and camera-space normals. The rasterizer uses 16×16 tiles. The package generates the sorted intersection IDs and offsets on CUDA and can also consume a caller's tile lists.
 
 ## Installation
 
@@ -74,6 +74,38 @@ For auxiliary AbsGrad sampling, the warp backward takes the candidate mask from 
 * Full chunk backward supports `compute_max_transmittance=True` and `compute_blend_weight=True` independently. Pass them to `rasterize` or set them on the input `xy` tensor before backward. Afterward `xy.max_transmittance` contains the maximum pre-blend transmittance and `xy.blend_weight` contains the sum of `alpha * T` over contributing pixels, one value per projected Gaussian. Repeated backwards on the same `xy` merge by max and sum respectively. Clear the attributes to collect a new batch on that tensor.
 * `sh_color(degree, dirs, dc, rest=None, visible=None)` evaluates SH degrees 0–4, adds 0.5 and clamps the result to nonnegative RGB.
 
+### Multi-camera API
+
+Use `lite_raster.multi` to render a shared Gaussian table from multiple cameras. Supply world-to-camera matrices `[B,4,4]`, intrinsics `[B,3,3]`, one image size and camera centers `[B,3]`. Each view can have its own focal lengths, principal point, pose and background. The camera count is selected at each call. Both Python entries use the same CUDA kernels. The project renderer continues to call the single-camera API.
+
+```python
+from lite_raster import Mode, multi
+
+pre = views, Ks, (width, height), centers
+# alpha has shape [N] and contains activated opacities, sh has shape [N,K,3].
+full, planes, normals, (_, _, ids, offsets) = multi.project(
+    pre, means, scales, quats, compensate=True, planes=True, normals=True,
+    isect_opacities=alpha, chained_isect="precise",
+)
+radii, xy, z, conics, dirs = full[:5]
+colors = multi.sh_color(degree, dirs, sh, visible=radii > 0)
+images = multi.rasterize(
+    xy, conics, alpha * full[7], colors, z, planes, normals, backgrounds,
+    Ks, offsets, ids, (width, height), Mode.ALPHA | Mode.EXPECTED | Mode.RADE,
+    backward_impl="warp",
+)
+loss, rgb_error, ssim = multi.fused_l1_ssim(images.render, targets)
+loss.backward()
+```
+
+All raster modes, output flags and backward implementations have the same meaning for a batch. Images have shape `[B,C,H,W]`, including single-channel maps. Hit flags, maximum transmittance and blend weights have shape `[B,N]`. Projected coordinates and their AbsGrad have shape `[B,N,2]`. RaDe planes and normals have shape `[B,N,3]`. The batch entry preserves the leading dimension for `B=1`. Opacity, feature colors and background can be shared (`[N]`, `[N,D]`, `[D]`) or carry a camera dimension. Gradients for shared tensors sum over views.
+
+The batched tile encoders return counts `[B,N]`, global keys, flat IDs and offsets `[B,tiles_y,tiles_x]`. A flat ID is `camera * N + row`. Offsets index the full sorted list. Standalone precise encoding takes the effective opacity after AA compensation.
+
+Both fused loss functions accept `[B,C,H,W]` targets and predictions. Each call treats the images as `B*C` independent spatial planes. It returns batch-mean scalars and, when requested, a pixel-error map with the input shape. SSIM windows stay inside each view. For depth-to-normal conversion, pass `images.exp_depth[:, 0]` and `Ks` to obtain `[B,H,W,3]`.
+
+Cluster culling selects the union of visible rows across cameras. Density statistics and RGB removal scores accumulate into the shared model rows. For deferred Adam, use one `multi.BackwardAdam` instance with `multi.project_adam` and `multi.indexed_sh_color` for the batch. Call `apply_pending_adam()` after backward to reduce the view contributions and update each shared parameter and its moments once.
+
 ### Optimized clustered training in Improved-GS
 
 Append `-c configs/lite_raster-clustered.yaml` to an Improved-GS training configuration with a GNS budget. This selects 128-row Morton clusters, fused visible-row geometry and SH, LiteGSAdam and fused GNS statistics. The original projection, tile ordering and alpha-blending kernels consume the resulting compact rows. GNS can also use `fused_density_stats: true` with `cluster_size: 0`.
@@ -91,7 +123,7 @@ Since 0.2, all raster image fields use contiguous `[C, H, W]` storage, including
 
 Append `configs/lite_raster-fused-rgb.yaml` to the clustered bicycle preset for joint L1 + SSIM training. The preset caches targets as contiguous CHW. For ordinary RGB training with GNS or vanilla density control and compatible plugins, it skips the alpha image. Adam and LiteGSAdam also omit the per-Gaussian hit buffer. SelectiveAdam retains it for its optimizer update. Explicit auxiliary requests and evaluation use the full renderer. The warp backward selects an FP32 specialization when training requires only signed gradients or signed gradients plus AbsGrad.
 
-`lite_raster.loss.fused_l1_ssim(image, target, weight)` returns the weighted loss, mean RGB error and SSIM as differentiable scalars. Both fused SSIM functions accept the same `rgb_diff_loss` and `lambda_l2` options as `VanillaMetrics`. For residual `d`, the default `l1` uses `abs(d)`, `l2` uses `d²`, and `l1+l2` uses `abs(d) + lambda_l2 * d²`. Pass `return_pixel_errors=True` to also receive the per-channel RGB error map. Each input is one FP32 CUDA image with a fixed target.
+`lite_raster.loss.fused_l1_ssim(image, target, weight)` returns the weighted loss, mean RGB error and SSIM as differentiable scalars. Both fused SSIM functions accept the same `rgb_diff_loss` and `lambda_l2` options as `VanillaMetrics`. For residual `d`, the default `l1` uses `abs(d)`, `l2` uses `d²`, and `l1+l2` uses `abs(d) + lambda_l2 * d²`. Pass `return_pixel_errors=True` to also receive the per-channel RGB error map. The inputs are FP32 CUDA CHW images or BCHW batches with a fixed target.
 
 Append `-c configs/snippets/lite_raster_tile_ssim.yaml` after the fused RGB preset to use PennyGS-style Tile SSIM during training. It shares the existing `lambda_dssim` weight and validation metrics. The corresponding Python function is `lite_raster.loss.fused_tile_l1_ssim(image, target, weight, step=global_step)`. It has the same outputs and computes one SSIM value per channel per 16×16 tile. The grid shifts with the training step and partial tiles contribute in proportion to their valid pixel counts.
 
@@ -101,4 +133,4 @@ The project's training loops call this automatically. In a custom loop using the
 
 Add `-c configs/snippets/gns_opacity_reg_adam_delta.yaml` to enable the GNS opacity regularizer with fused backward Adam. On a regularization step, GNS uses PyTorch to retain the gradient of the opacity tensor returned by the renderer. It combines that gradient and the two opacity moments to compute the difference between the LiteGSAdam update with and without regularization. GNS applies 1.25 times this difference to all opacity logits after the rendering update, before pruning. The snippet sets `model.density.init_args.opacity_reg_adam_delta_scale`. GNS uses its configured regularization interval, weight schedule and budget.
 
-This training mode supports one FP32 pinhole view and one backward per optimizer step, image losses, optional RaDe maps and position-moment statistics. Camera poses are detached. Use the ordinary optimizer path for other raw-parameter regularizers, gradient accumulation and auxiliary backwards. Validation and standalone renders use ordinary projection and SH.
+The fused optimizer supports one FP32 pinhole view or one camera batch and one backward per optimizer step, image losses, optional RaDe maps and position-moment statistics. Camera poses are detached. Use the ordinary optimizer path for other raw-parameter regularizers, gradient accumulation and auxiliary backwards. Validation and standalone renders use ordinary projection and SH.

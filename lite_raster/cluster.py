@@ -1,6 +1,7 @@
 """Cull Morton clusters and compact differentiable Gaussian rows for dense kernels."""
 import torch
 
+from ._batch import check_batch
 from .backend import check_launch, gpu_cc, library, pointer
 
 
@@ -9,20 +10,22 @@ def visible_rows(pre, means, scales, order, row_clusters, size, eps):
     """Return unique global row IDs in the original order, preserving equal-depth ties."""
     view, intrinsics, (width, height), _ = pre
     n = means.shape[0]
+    b = len(view)
+    check_batch(b, n)
     if n == 0:
         return order
     if not (means.is_cuda and scales.shape == means.shape == (n, 3)
             and means.dtype == scales.dtype == view.dtype == intrinsics.dtype == torch.float32
             and order.shape == row_clusters.shape == (n,) and order.dtype == torch.int64
-            and row_clusters.dtype == torch.int32 and view.shape == (1, 4, 4)
-            and intrinsics.shape == (1, 3, 3) and size > 0
+            and row_clusters.dtype == torch.int32 and view.shape == (b, 4, 4)
+            and intrinsics.shape == (b, 3, 3) and size > 0
             and all(t.device == means.device for t in (scales, order, row_clusters, view, intrinsics))):
         raise ValueError("Invalid dense cluster inputs")
     buffers = [t.contiguous() for t in (means, scales, order, view, intrinsics)]
     visible = means.new_empty((1 + (n - 1) // size,), dtype=torch.bool)
     with torch.cuda.device(means.device):
         cull = library("cluster_cull", gpu_cc(means.device)).cluster_cull
-        check_launch(cull(*map(pointer, buffers), n, size, width, height, eps, pointer(visible),
+        check_launch(cull(*map(pointer, buffers), n, size, width, height, b, eps, pointer(visible),
                           torch.cuda.current_stream().cuda_stream))
     # Materializing the exact size incurs one device-to-host size synchronization.
     return visible.index_select(0, row_clusters).nonzero(as_tuple=True)[0]
@@ -97,8 +100,10 @@ class ClusterBounds:
     def visible_rows(self, pre, means, scales, eps, updates=(None, None)):
         """scales are raw logs. Unrecognized changes trigger a full bounds rebuild."""
         view, intrinsics, (width, height), _ = pre
+        b = len(view)
+        check_batch(b, self.n)
         if (not self.matches(means, scales) or not means.is_cuda or means.shape != scales.shape
-                or means.shape != (self.n, 3) or view.shape != (1, 4, 4) or intrinsics.shape != (1, 3, 3)
+                or means.shape != (self.n, 3) or view.shape != (b, 4, 4) or intrinsics.shape != (b, 3, 3)
                 or any(t.device != means.device or t.dtype != torch.float32 for t in (means, scales, view, intrinsics))):
             raise ValueError("Invalid contiguous-cluster bounds inputs")
         if self.n == 0:
@@ -114,7 +119,7 @@ class ClusterBounds:
                                                 pointer(self.max_scales), self.stream))
             matrices = (view.contiguous(), intrinsics.contiguous())
             check_launch(lib.cluster_cull(*map(pointer, (self.endpoints, self.max_scales, self.order, *matrices)),
-                                          2 * self.blocks, 2, width, height, eps, pointer(self.visible), self.stream))
+                                          2 * self.blocks, 2, width, height, b, eps, pointer(self.visible), self.stream))
             check_launch(lib.select_blocks(pointer(self.visible), self.blocks, self.n, pointer(self.selected),
                                           pointer(self.count), self.stream))
             rows = means.new_empty(int(self.count.item()), dtype=torch.long)

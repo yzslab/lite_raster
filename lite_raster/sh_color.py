@@ -1,17 +1,19 @@
 """Single-thread-per-Gaussian FP32 SH colour with coefficient-only gradients."""
 import torch
 
+from ._batch import check_batch
 from .backend import P, check_launch, gpu_cc, library, pointer
 
 
 def _launch(dirs, dc, rest, visible, rgb, gate, degree, capacity, packed, backward):
-    if dirs.shape[0] == 0:
+    if dirs.shape[-2] == 0:
         return
     buffers = (P * 6)(*map(pointer, (dirs, dc, rest, visible, rgb, gate)))
     with torch.cuda.device(dirs.device):
         kernel = library("sh_color", gpu_cc(dirs.device)).sh_color
         stream = torch.cuda.current_stream().cuda_stream
-        check_launch(kernel(buffers, len(dirs), degree, capacity, packed, stream, backward))
+        check_launch(kernel(buffers, dirs.shape[-2], degree, capacity, packed, stream, backward,
+                            dirs.shape[0] if dirs.ndim == 3 else 1))
 
 
 class _SHColor(torch.autograd.Function):
@@ -20,7 +22,7 @@ class _SHColor(torch.autograd.Function):
         packed = rest is None
         capacity = dc.shape[1] if packed else 1 + rest.shape[1]
         rgb = torch.empty_like(dirs)
-        gate = torch.empty(len(dirs), dtype=torch.uint8, device=dirs.device) if save_gate else None
+        gate = torch.empty(dirs.shape[:-1], dtype=torch.uint8, device=dirs.device) if save_gate else None
         _launch(dirs, dc, rest, visible, rgb, gate, degree, capacity, packed, False)
         if save_gate:
             ctx.save_for_backward(dirs, gate)
@@ -42,9 +44,10 @@ class _SHColor(torch.autograd.Function):
 
 def sh_color(degree, dirs, dc, rest=None, visible=None):
     """Accept [N,K,3] coefficients, or separate [N,1,3] and [N,K-1,3] tensors."""
-    if dirs.ndim != 2 or dirs.shape[1] != 3 or not dirs.is_cuda:
-        raise ValueError("dirs must be a CUDA tensor of shape [N,3]")
-    n = len(dirs)
+    if dirs.ndim not in (2, 3) or dirs.shape[-1] != 3 or not dirs.is_cuda:
+        raise ValueError("dirs must be a CUDA tensor of shape [N,3] or [B,N,3]")
+    n = dirs.shape[-2]
+    check_batch(dirs.shape[0] if dirs.ndim == 3 else 1, n)
     coeffs = (dc,) if rest is None else (dc, rest)
     for t in coeffs:
         if t.ndim != 3 or t.shape[0] != n or t.shape[2] != 3:
@@ -57,8 +60,8 @@ def sh_color(degree, dirs, dc, rest=None, visible=None):
     if degree not in range(5) or capacity < (degree + 1) ** 2:
         raise ValueError("SH degree must be 0–4 and fit the coefficient capacity")
     if visible is not None:
-        if visible.shape != (n,) or visible.device != dirs.device or visible.dtype != torch.bool:
-            raise ValueError("visibility must be a boolean tensor of shape [N] on the same device")
+        if visible.shape != dirs.shape[:-1] or visible.device != dirs.device or visible.dtype != torch.bool:
+            raise ValueError("visibility must have one boolean per direction on the same device")
         visible = visible.contiguous()
     save_gate = torch.is_grad_enabled() and any(t.requires_grad for t in coeffs)
     return _SHColor.apply(dirs.detach().contiguous(), dc.contiguous(),

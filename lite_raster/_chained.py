@@ -53,7 +53,7 @@ def project_encode(inputs, outputs, spec, kind, tile, alpha, adam_opacity=None):
     if kind == "precise" and adam_opacity is None:
         if alpha is None:
             raise ValueError("Precise chained tile encoding requires activated isect_opacities")
-        alpha = _opacity(alpha, inputs[0], len(inputs[0]))
+        alpha = _opacity(alpha, inputs[0], len(inputs[0]), len(inputs[3]))
     module = _extension(gpu_cc(inputs[0].device))
     launch = module.precise if kind == "precise" else module.bbox
     return launch(inputs, outputs, alpha, adam_opacity, *spec, tile)

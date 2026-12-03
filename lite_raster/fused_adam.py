@@ -1,9 +1,10 @@
-"""Single-view projection and indexed SH with a deferred, fused LiteGSAdam step."""
+"""Batched projection and indexed SH with a deferred, fused LiteGSAdam step."""
 import ctypes as ct
 from weakref import ref
 
 import torch
 
+from ._batch import check_batch
 from ._chained import project_encode
 from .backend import AdamGroup, P, ProjectionStep, check_launch, gpu_cc, library, pointer
 from .preprocess import _check_rows, _gather_geometry
@@ -76,6 +77,7 @@ class BackwardAdam:
                 kernel = library("cluster_preprocess", gpu_cc(ids.device)).colors_adam
                 buffers = (P * 4)(*map(pointer, (ids, dirs, gate, grad)))
                 check_launch(kernel(buffers, groups, len(ids), degree, 1 + params[1].shape[1],
+                                    len(dirs) if dirs.ndim == 3 else 1,
                                     torch.cuda.current_stream().cuda_stream))
             torch.autograd.graph.increment_version(written)
 
@@ -88,7 +90,7 @@ class BackwardAdam:
         d_opacity = d_opacity.contiguous() if d_opacity is not None else None
         d_scale = d_scale.contiguous() if d_scale is not None else None
         step = ProjectionStep(groups, *map(pointer, (ids, alpha, length, None, d_opacity, d_scale)), projected_grad)
-        stats = _position_stats(inputs[0], moment_state) if projected_grad else ()
+        stats = _position_stats(inputs[0], moment_state, len(inputs[3])) if projected_grad else ()
         outputs = (radii, None, None, conic, None, None, None, comp, None, None)
         _run(inputs, outputs, [g.contiguous() if g is not None else None for g in upstream],
              (), stats, spec, True, step)
@@ -107,8 +109,8 @@ class _ProjectAdam(torch.autograd.Function):
         raw = means, log_scales, quats, logits
         (pos, scales, rot, alpha), length = _gather_geometry(ids, raw)
         inputs = pos, scales, rot, view, K, center
-        outputs = _outputs(pos, spec[-1], compensate)
-        opacity = pos.new_empty(len(ids))
+        outputs = _outputs(pos, spec[-1], compensate, len(view))
+        opacity = pos.new_empty((len(view), len(ids)))
         if chained_isect is None:
             step = ProjectionStep(ids=pointer(ids), alpha=pointer(alpha), opacity=pointer(opacity))
             _run(inputs, outputs, (), (), (), spec, False, step)
@@ -131,13 +133,30 @@ class _ProjectAdam(torch.autograd.Function):
 def project_adam(pre, ids, means, scales, rotations, opacities, adam, *, eps, radius_clip,
                  compensate=False, planes=False, normals=False, legacy=False, isect_tile_size=None, chained_isect=None):
     """Gather raw rows, project and return the opacity consumed by tile encoding and blending."""
+    if pre[0].shape[:1] != (1,):
+        raise ValueError("Use lite_raster.multi.project_adam for a batch of cameras")
+    full, plane, normal, opacity, scales_out, *tail = project_adam_batch(
+        pre, ids, means, scales, rotations, opacities, adam, eps=eps, radius_clip=radius_clip,
+        compensate=compensate, planes=planes, normals=normals, legacy=legacy,
+        isect_tile_size=isect_tile_size, chained_isect=chained_isect)
+    return (full, plane[0] if plane is not None else None, normal[0] if normal is not None else None,
+            opacity[0], scales_out, *tail)
+
+
+def project_adam_batch(pre, ids, means, scales, rotations, opacities, adam, *, eps, radius_clip,
+                       compensate=False, planes=False, normals=False, legacy=False, isect_tile_size=None,
+                       chained_isect=None):
     _check_rows(ids, means)
     view, K, (w, h), center = pre
     n = len(means)
+    b = len(view)
+    check_batch(b, len(ids))
+    if min(w, h) <= 0 or max(w, h) >= 2**31:
+        raise ValueError("Invalid image dimensions")
     inputs = means, scales, rotations, opacities, view, K, center
-    shapes = ((n, 3), (n, 3), (n, 4), (n, 1), (1, 4, 4), (1, 3, 3), (1, 3))
+    shapes = ((n, 3), (n, 3), (n, 4), (n, 1), (b, 4, 4), (b, 3, 3), (b, 3))
     if any(t.shape != shape or t.dtype != torch.float32 or t.device != means.device for t, shape in zip(inputs, shapes)):
-        raise ValueError("Expected FP32 vanilla Gaussians and one pinhole camera")
+        raise ValueError("Expected FP32 vanilla Gaussians and batched pinhole cameras")
     if legacy and (planes or normals):
         raise ValueError("Select basic normals or RaDe geometry")
     mode = int(planes) | (int(normals) << 1) | (int(legacy) << 2)

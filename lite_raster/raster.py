@@ -4,6 +4,7 @@ from typing import NamedTuple
 
 import torch
 
+from ._batch import broadcast, check_batch
 from ._toolchain import CHUNK_BLEND_WEIGHT, CHUNK_MAX_TRANSMITTANCE
 from .backend import Args, P, check_launch, gpu_cc, library, pointer
 
@@ -60,6 +61,7 @@ def _run(inputs, outputs, cache, spec, upstream=(), grads=(), absolute=None, mom
         inputs[-1].numel(),
         pointer(max_transmittance),
         pointer(blend_weight),
+        xy.shape[0] if xy.ndim == 3 else 1,
     )
     with torch.cuda.device(xy.device):
         source = _BACKWARD_SOURCES[backward_impl] if grads else "raster"
@@ -84,12 +86,12 @@ class _Raster(torch.autograd.Function):
 
         def image(channels, enabled=True, dtype=None):
             if enabled:
-                return torch.empty((channels, h, w), dtype=dtype or xy.dtype, device=xy.device)
+                return torch.empty((*xy.shape[:-2], channels, h, w), dtype=dtype or xy.dtype, device=xy.device)
             return None
 
         hard = f & (Mode.HARD | Mode.HARD_DEPTH | Mode.HARD_ALPHA)
         outputs = (
-            image(colors.shape[1], colors.shape[1] > 0),
+            image(colors.shape[-1], colors.shape[-1] > 0),
             image(1, f & Mode.ALPHA),
             image(1, f & Mode.INVERSE),
             image(1, f & Mode.HARD),
@@ -106,7 +108,7 @@ class _Raster(torch.autograd.Function):
             image(1, f & Mode.NORMAL and not f & Mode.RAW_NORMAL),
             image(1),
             image(1, hard),
-            torch.zeros(len(xy), device=xy.device, dtype=torch.bool) if f & Mode.HIT else None,
+            torch.zeros(xy.shape[:-1], device=xy.device, dtype=torch.bool) if f & Mode.HIT else None,
         )
         _run(inputs, outputs, cache, spec)
         ctx.save_for_backward(*inputs, *outputs, *cache)
@@ -129,11 +131,13 @@ class _Raster(torch.autograd.Function):
                           or getattr(xy, "compute_blend_weight", False))
         flags = Mode(int(flags) & _ALL_FLAGS)
         if candidates is not None:
-            if candidates.dtype != torch.bool or candidates.device != xy.device or candidates.shape != (len(xy),):
+            if xy.ndim == 3:
+                candidates = broadcast(candidates, xy.shape[0], (xy.shape[1],))
+            if candidates.dtype != torch.bool or candidates.device != xy.device or candidates.shape != xy.shape[:-1]:
                 raise ValueError("Expected a boolean auxiliary candidate mask on the projection device")
             candidates = candidates.contiguous()
         abs_only = (candidates is not None and not collect_moments and impl != "pixel"
-                    and inputs[3].shape[1] == 3)
+                    and inputs[3].shape[-1] == 3)
         if (collect_max_t or collect_weight) and (impl != "chunk" or abs_only):
             raise ValueError("Blend statistics require full chunk backward")
         if abs_only:
@@ -168,9 +172,9 @@ class _Raster(torch.autograd.Function):
                     g = torch.zeros_like(img)
                 upstream.append(g)
         absolute = torch.zeros_like(xy) if getattr(xy, "lite_absgrad", False) or candidates is not None else None
-        moments = xy.new_zeros((len(xy), 6)) if collect_moments else None
-        max_t = xy.new_zeros(len(xy)) if collect_max_t else None
-        weight = xy.new_zeros(len(xy)) if collect_weight else None
+        moments = xy.new_zeros((*xy.shape[:-1], 6)) if collect_moments else None
+        max_t = xy.new_zeros(xy.shape[:-1]) if collect_max_t else None
+        weight = xy.new_zeros(xy.shape[:-1]) if collect_weight else None
         _run(inputs, outputs, cache, (width, height, flags, impl), upstream, grads, absolute, moments,
              candidates if abs_only else None, max_t, weight)
         if max_t is not None:
@@ -213,12 +217,28 @@ def rasterize(
     xy tensors merge by max and sum respectively. Clear the attributes before
     using the same xy to collect statistics for a new batch.
     """
+    return _rasterize(xy, conics, opacity, colors, z, planes, normals, background, K, offsets, ids, size, flags,
+                      backward_impl, compute_max_transmittance, compute_blend_weight, batched=False)
+
+
+def rasterize_batch(xy, conics, opacity, colors, z, planes, normals, background, K, offsets, ids, size, flags,
+                    *, backward_impl="warp", compute_max_transmittance=False, compute_blend_weight=False):
+    """Rasterize [B,N,2] projected centers into contiguous [B,C,H,W] images."""
+    return _rasterize(xy, conics, opacity, colors, z, planes, normals, background, K, offsets, ids, size, flags,
+                      backward_impl, compute_max_transmittance, compute_blend_weight, batched=True)
+
+
+def _rasterize(xy, conics, opacity, colors, z, planes, normals, background, K, offsets, ids, size, flags,
+               backward_impl, compute_max_transmittance, compute_blend_weight, batched):
     w, h = size
     if backward_impl not in _BACKWARD_SOURCES:
         raise ValueError("backward_impl must be 'pixel', 'warp' or 'chunk'")
-    n = len(xy)
-    if not xy.is_cuda or xy.dtype != torch.float32 or xy.shape != (n, 2) or not xy.is_contiguous():
-        raise ValueError("xy must be a contiguous CUDA float32 [N,2] tensor")
+    if (xy.ndim != (3 if batched else 2) or xy.shape[-1] != 2 or not xy.is_cuda
+            or xy.dtype != torch.float32 or not xy.is_contiguous()):
+        raise ValueError("Expected contiguous FP32 CUDA xy with shape [N,2] or [B,N,2] for the selected entry")
+    prefix, n = xy.shape[:-2], xy.shape[-2]
+    b = xy.shape[0] if batched else 1
+    check_batch(b, n)
     if w <= 0 or h <= 0 or int(flags) & ~_ALL_FLAGS:
         raise ValueError("Invalid image size or output flags")
     if backward_impl != "chunk" and (compute_max_transmittance or compute_blend_weight):
@@ -228,11 +248,12 @@ def rasterize(
         spec_flags |= CHUNK_MAX_TRANSMITTANCE
     if compute_blend_weight:
         spec_flags |= CHUNK_BLEND_WEIGHT
-    if (
-        offsets.shape not in [((h + 15) // 16, (w + 15) // 16), (1, (h + 15) // 16, (w + 15) // 16)]
-        or ids.ndim != 1
-    ):
-        raise ValueError("Expected tile offsets for a single view and flat intersection IDs")
+    grid = ((h+15)//16, (w+15)//16)
+    offset_shapes = ((b, *grid),) if batched else (grid, (1, *grid))
+    if offsets.shape not in offset_shapes or ids.ndim != 1:
+        raise ValueError("Expected one tile-offset grid per camera and flat intersection IDs")
+    if grid[0] > 65535 or b * grid[0] * grid[1] >= 2**31 or ids.numel() >= 2**31:
+        raise ValueError("Tile layout exceeds CUDA indexing limits")
     for t in (offsets, ids):
         if t.device != xy.device or t.dtype != torch.int32:
             raise ValueError("Intersections must be int32 tensors on the same GPU")
@@ -242,15 +263,20 @@ def rasterize(
     def feature(t, shape, required=True):
         if t is None and not required:
             return None
+        if batched:
+            t = broadcast(t, b, shape)
+        shape = (*prefix, *shape)
         if t is None or t.shape != shape or t.device != xy.device or t.dtype != xy.dtype:
             raise ValueError(f"Expected float32 tensor of shape {shape} on {xy.device}")
         return t.contiguous()
 
     if colors is None:
-        colors = xy.new_empty((n, 0))
+        colors = xy.new_empty((*prefix, n, 0))
     channels = colors.shape[-1]
     if channels > 513:
         raise ValueError("At most 513 feature channels are supported")
+    if max(w*h*max(3, channels), b*n*max(6, channels)) >= 2**31:
+        raise ValueError("Image or feature array exceeds CUDA indexing limits")
     if background is None:
         background = xy.new_zeros(channels)
     active_depth = flags & _DEPTH_FLAGS

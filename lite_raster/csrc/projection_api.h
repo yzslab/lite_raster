@@ -16,6 +16,7 @@ struct ProjectionArgs {
     float *stats[4]; // pixel, world, pixel_ssim, world_ssim
     int n, w, h;
     float eps, clip;
+    int cameras;
 };
 struct ProjectionStep {
     AdamGroup groups[4]; // mean, log scale, raw quaternion, opacity logit
@@ -31,7 +32,7 @@ struct TilePairs {
     int *counts;
     int64_t *keys;
     int *ids;
-    int tile_size, width, height;  // width and height in tiles
+    int tile_size, width, height, points_per_camera;  // width and height in tiles
 };
 } // namespace lite_raster
 

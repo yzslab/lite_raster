@@ -1,8 +1,9 @@
-"""Dense FP32 projection for one pinhole camera, with optional RaDe geometry."""
+"""Dense FP32 projection for pinhole cameras, with optional RaDe geometry."""
 import ctypes as ct
 
 import torch
 
+from ._batch import check_batch
 from ._chained import project_encode
 from .backend import P, ProjectionArgs, check_launch, gpu_cc, library, pointer
 
@@ -15,7 +16,7 @@ def _run(inputs, outputs, upstream, grads, stats, spec, backward, step=None):
     args = ProjectionArgs(
         (P * 6)(*map(pointer, inputs)), (P * 10)(*map(pointer, outputs)),
         (P * 10)(*map(pointer, upstream)), (P * 4)(*map(pointer, grads)),
-        (P * 4)(*map(pointer, stats)), len(means), w, h, eps, radius_clip,
+        (P * 4)(*map(pointer, stats)), len(means), w, h, eps, radius_clip, len(inputs[3]),
     )
     with torch.cuda.device(means.device):
         lib = library("fused_projection", gpu_cc(means.device))
@@ -26,22 +27,22 @@ def _run(inputs, outputs, upstream, grads, stats, spec, backward, step=None):
             check_launch(lib.projection_adam(ct.byref(args), mode, stream, backward, ct.byref(step)))
 
 
-def _outputs(means, mode, compensate):
+def _outputs(means, mode, compensate, b=1):
     n = len(means)
-    radii = means.new_empty((1, n), dtype=torch.int32)
-    xy = means.new_empty((1, n, 2))
-    z = means.new_empty((1, n))
-    conic = means.new_empty((1, n, 3))
+    radii = means.new_empty((b, n), dtype=torch.int32)
+    xy = means.new_empty((b, n, 2))
+    z = means.new_empty((b, n))
+    conic = means.new_empty((b, n, 3))
     comp = torch.empty_like(z) if compensate else None
     outputs = (radii, xy, z, conic, torch.empty_like(conic),
                torch.empty_like(conic) if mode == 4 else None,
                torch.empty_like(z) if mode == 4 else None, comp,
-               torch.empty_like(means) if mode & 1 else None,
-               torch.empty_like(means) if mode & 2 else None)
+               torch.empty_like(conic) if mode & 1 else None,
+               torch.empty_like(conic) if mode & 2 else None)
     return outputs
 
 
-def _position_stats(means, state):
+def _position_stats(means, state, b=1):
     stats = []
     for source, target in (("pixel", "world"), ("pixel_ssim", "world_ssim")):
         pixel = state.get(source)
@@ -52,9 +53,9 @@ def _position_stats(means, state):
                 raise ValueError("Position statistics must use the projection's FP32 device")
             if source == "pixel_ssim" and stats[0] is None:
                 raise RuntimeError("SSIM position statistics require full statistics too")
-            world = means.new_zeros((1, len(means), 10))
+            world = means.new_zeros((b, len(means), 10))
             state[target] = world
-            stats.extend((pixel.reshape(1, len(means), 6).contiguous(), world))
+            stats.extend((pixel.reshape(b, len(means), 6).contiguous(), world))
     return stats
 
 
@@ -64,7 +65,7 @@ class _Projection(torch.autograd.Function):
         ctx.set_materialize_grads(False)
         ctx.spec = spec
         inputs = means, scales, quats, view, K, center
-        outputs = _outputs(means, spec[-1], compensate)
+        outputs = _outputs(means, spec[-1], compensate, len(view))
         radii, xy, _, conic, _, _, _, comp = outputs[:8]
         if isect is None:
             _run(inputs, outputs, (), (), (), spec, False)
@@ -84,7 +85,7 @@ class _Projection(torch.autograd.Function):
                  for t, needed in zip((means, scales, quats), ctx.needs_input_grad[:3])]
         grads.append(torch.zeros_like(view) if ctx.needs_input_grad[3] else None)
         outputs = (radii, None, None, conic, None, None, None, comp, None, None)
-        stats = _position_stats(means, ctx.position_moment_state)
+        stats = _position_stats(means, ctx.position_moment_state, len(view))
         _run(inputs, outputs, [t.contiguous() if t is not None else None for t in upstream[:10]],
              grads, stats, ctx.spec, True)
         return tuple(grads) + (None,) * (len(ctx.needs_input_grad) - len(grads))
@@ -96,13 +97,29 @@ def project(pre, means, scales, quats, eps=0.3, radius_clip=0., compensate=False
     in one C++ call. Precise encoding takes activated, pre-AA isect_opacities.
     Passing only isect_opacities selects chained precise encoding.
     """
+    if pre[0].shape[:1] != (1,):
+        raise ValueError("Use lite_raster.multi.project for a batch of cameras")
+    full, planes_out, normals_out, *tail = project_batch(
+        pre, means, scales, quats, eps, radius_clip, compensate, planes, normals, legacy,
+        isect_opacities=isect_opacities, tile_size=tile_size, chained_isect=chained_isect)
+    return (full, planes_out[0] if planes_out is not None else None,
+            normals_out[0] if normals_out is not None else None, *tail)
+
+
+def project_batch(pre, means, scales, quats, eps=0.3, radius_clip=0., compensate=False, planes=False,
+                  normals=False, legacy=False, *, isect_opacities=None, tile_size=16, chained_isect=None):
+    """Project shared [N,3] means into B equal-sized views, preserving B on all projected outputs."""
     view, K, (w, h), center = pre
     inputs = (means, scales, quats, view, K, center)
     n = len(means)
-    shapes = ((n, 3), (n, 3), (n, 4), (1, 4, 4), (1, 3, 3), (1, 3))
+    b = len(view)
+    check_batch(b, n)
+    if min(w, h) <= 0 or max(w, h) >= 2**31:
+        raise ValueError("Invalid image dimensions")
+    shapes = ((n, 3), (n, 3), (n, 4), (b, 4, 4), (b, 3, 3), (b, 3))
     if not means.is_cuda or any(t.shape != shape or t.device != means.device or t.dtype != torch.float32
                                 for t, shape in zip(inputs, shapes)):
-        raise ValueError("Expected FP32 Gaussian parameters and one CUDA pinhole camera")
+        raise ValueError("Expected FP32 Gaussian parameters and batched CUDA pinhole cameras")
     if K.requires_grad and (planes or normals):
         raise ValueError("RaDe intrinsic gradients are unsupported")
     if legacy and (planes or normals):

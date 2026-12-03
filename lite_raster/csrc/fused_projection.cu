@@ -1,4 +1,4 @@
-// Single-view pinhole projection. Use gsplat's projection,
+// Dense pinhole projection. Use gsplat's projection,
 // quaternion adjoints and center-path moment transform for the basic outputs.
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
@@ -86,7 +86,7 @@ __device__ M mm(M a, M b) {
 struct NoStep {};
 
 __device__ void update_geometry(const lite_raster::ProjectionArgs &a, const lite_raster::ProjectionStep &step,
-                                int i, V gm, V gs, Q gq) {
+                                int i, V gm, V gs, Q gq, float opacity_grad) {
     const int64_t row = step.ids[i];
     if (step.geometry_grad) {
         const Q q = glm::make_vec4(a.quat + 4*i);
@@ -103,36 +103,19 @@ __device__ void update_geometry(const lite_raster::ProjectionArgs &a, const lite
     }
     if (step.d_opacity) {
         float alpha = step.alpha[i];
-        float grad = step.d_opacity[i];
-        if (a.out[Compensation]) grad *= static_cast<const float *>(a.out[Compensation])[i];
-        adam_update(step.groups[3], row, grad * (1.f - alpha) * alpha);
+        adam_update(step.groups[3], row, opacity_grad * (1.f - alpha) * alpha);
     }
 }
 
 template<int Mode, bool Back, class Step>
-__global__ void project(lite_raster::ProjectionArgs a, Step step) {
+__device__ __forceinline__ void project_view(lite_raster::ProjectionArgs a, Step step, int i,
+                                             V &sum_m, V &sum_s, Q &sum_q, float opacity_comp_grad = 0.f) {
     constexpr bool fused = !std::is_same_v<Step, NoStep>;
     constexpr bool plane = Mode & Planes, normal = Mode & Normals, legacy = Mode & Legacy;
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= a.n) return;
     int *radii = static_cast<int *>(a.out[Radius]);
     if constexpr (Back) {
-        if constexpr (fused) {
-            if (!step.geometry_grad) {
-                update_geometry(a, step, i, V(0.f), V(0.f), Q(0.f));
-                return;
-            }
-        }
-        if (!radii[i]) {
-            if constexpr (fused) {
-                update_geometry(a, step, i, V(0.f), V(0.f), Q(0.f));
-            } else {
-                if (a.gm) put3(a.gm + 3*i, V(0.f));
-                if (a.gs) put3(a.gs + 3*i, V(0.f));
-                if (a.gq) *reinterpret_cast<float4 *>(a.gq + 4*i) = make_float4(0,0,0,0);
-            }
-            return;
-        }
+        if constexpr (fused) if (!step.geometry_grad) return;
+        if (!radii[i]) return;
     } else {
         radii[i] = 0;
         if constexpr (fused) step.opacity[i] = a.out[Compensation] ? 0.f : step.alpha[i];
@@ -237,9 +220,7 @@ __global__ void project(lite_raster::ProjectionArgs a, Step step) {
         V conic = glm::make_vec3(out3(a.out[Conic], i)), gc = grad3(a.up[Conic], i);
         const M2 inv(conic.x,conic.y,conic.y,conic.z);
         M2 gc2 = inverse_adjoint(conic, gc);
-        float gcomp = grad1(a.up[Compensation], i);
-        if constexpr (fused)
-            if (step.d_opacity) gcomp += __fmul_rn(step.d_opacity[i], step.alpha[i]);
+        float gcomp = grad1(a.up[Compensation], i) + opacity_comp_grad;
         if (a.out[Compensation] && (a.up[Compensation] || gcomp != 0.f))
             add_blur_vjp(a.eps, inv, static_cast<float *>(a.out[Compensation])[i], gcomp, gc2);
         for (int j = 0; j < 4; j += 2)
@@ -263,13 +244,9 @@ __global__ void project(lite_raster::ProjectionArgs a, Step step) {
         } else {
             quat_scale_to_covar_vjp(quat, s, axes, gcov, gq, gs);
         }
-        if constexpr (fused) {
-            update_geometry(a, step, i, gm, gs, gq);
-        } else {
-            if (a.gm) put3(a.gm + 3*i, gm);
-            if (a.gs) put3(a.gs + 3*i, gs);
-            if (a.gq) for (int j = 0; j < 4; ++j) a.gq[4*i+j] = gq[j];
-        }
+        sum_m += gm;
+        sum_s += gs;
+        sum_q += gq;
         if (a.gv) {
             auto group = cooperative_groups::coalesced_threads();
             for (int r = 0; r < 3; ++r) for (int c = 0; c < 4; ++c) {
@@ -284,11 +261,68 @@ __global__ void project(lite_raster::ProjectionArgs a, Step step) {
     }
 }
 
+__device__ __forceinline__ lite_raster::ProjectionArgs camera_args(lite_raster::ProjectionArgs a, int camera) {
+    if (camera == 0) return a;
+    const int64_t base = int64_t(camera) * a.n;
+    a.view += 16 * camera;
+    a.K += 9 * camera;
+    a.center += 3 * camera;
+    if (a.gv) a.gv += 16 * camera;
+    constexpr int widths[] = {1, 2, 1, 3, 3, 3, 1, 1, 3, 3};
+    #pragma unroll
+    for (int k = 0; k < 10; ++k) {
+        if (a.out[k]) a.out[k] = static_cast<char *>(a.out[k]) + 4 * base * widths[k];
+        if (a.up[k]) a.up[k] += base * widths[k];
+    }
+    #pragma unroll
+    for (int k = 0; k < 4; ++k)
+        if (a.stats[k]) a.stats[k] += base * (k % 2 ? 10 : 6);
+    return a;
+}
+
+template<int Mode, bool Back, class Step>
+__global__ void project(lite_raster::ProjectionArgs a, Step step) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= a.n) return;
+    V gm(0.f), gs(0.f);
+    Q gq(0.f);
+    constexpr bool fused = !std::is_same_v<Step, NoStep>;
+    if constexpr (!Back) {
+        if constexpr (fused) step.opacity += int64_t(blockIdx.y) * a.n;
+        project_view<Mode, false>(camera_args(a, blockIdx.y), step, i, gm, gs, gq);
+    } else {
+        float opacity_grad = 0.f;
+        for (int c = 0; c < a.cameras; ++c) {
+            auto view = camera_args(a, c);
+            float comp_grad = 0.f;
+            if constexpr (fused) {
+                if (step.d_opacity) {
+                    const float g = step.d_opacity[int64_t(c) * a.n + i];
+                    if (view.out[Compensation]) {
+                        comp_grad = __fmul_rn(g, step.alpha[i]);
+                        opacity_grad += g * static_cast<const float *>(view.out[Compensation])[i];
+                    } else {
+                        opacity_grad += g;
+                    }
+                }
+            }
+            project_view<Mode, true>(view, step, i, gm, gs, gq, comp_grad);
+        }
+        if constexpr (fused) {
+            update_geometry(a, step, i, gm, gs, gq, opacity_grad);
+        } else {
+            if (a.gm) put3(a.gm + 3*i, gm);
+            if (a.gs) put3(a.gs + 3*i, gs);
+            if (a.gq) for (int j = 0; j < 4; ++j) a.gq[4*i+j] = gq[j];
+        }
+    }
+}
+
 template<int Mode, class Step>
 void launch(const lite_raster::ProjectionArgs &a, cudaStream_t stream, bool back, Step step) {
     const int blocks = (a.n - 1) / 128 + 1;
     if (back) project<Mode, true><<<blocks,128,0,stream>>>(a, step);
-    else project<Mode, false><<<blocks,128,0,stream>>>(a, step);
+    else project<Mode, false><<<dim3(blocks, a.cameras),128,0,stream>>>(a, step);
 }
 template<class Step>
 int dispatch(const lite_raster::ProjectionArgs *a, int mode, cudaStream_t stream, bool back, Step step) {

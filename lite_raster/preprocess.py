@@ -1,6 +1,7 @@
 """FP32 operations on unique, sorted Gaussian rows produced by cluster culling."""
 import torch
 
+from ._batch import check_batch
 from .backend import P, check_launch, gpu_cc, library, pointer
 from .sh_color import _launch as launch_sh
 
@@ -64,9 +65,9 @@ class _IndexedSH(torch.autograd.Function):
     @staticmethod
     def forward(ctx, ids, dirs, visible, dc, rest, degree, adam):
         colors = torch.empty_like(dirs)
-        gate = ids.new_empty(len(ids), dtype=torch.uint8)
+        gate = ids.new_empty(dirs.shape[:-1], dtype=torch.uint8)
         buffers = (dirs, dc.contiguous(), rest.contiguous(), visible, colors, gate, ids)
-        _launch("colors", dirs, buffers, len(ids), degree, 1 + rest.shape[1])
+        _launch("colors", dirs, buffers, len(ids), degree, 1 + rest.shape[1], len(dirs) if dirs.ndim == 3 else 1)
         ctx.adam = adam
         ctx.save_for_backward(ids, dirs, gate, *((dc, rest) if adam is not None else ()))
         ctx.dc_shape, ctx.rest_shape, ctx.degree = dc.shape, rest.shape, degree
@@ -87,8 +88,9 @@ class _IndexedSH(torch.autograd.Function):
 def indexed_sh_color(ids, dirs, visible, dc, rest, degree, *, adam=None):
     """Evaluate active SH bands directly from the original coefficient tables."""
     _check_rows(ids, dirs)
-    if (dirs.shape != (len(ids), 3) or visible.shape != (len(ids),) or visible.dtype != torch.bool
-            or visible.device != dirs.device or dc.shape != (len(rest), 1, 3) or rest.ndim != 3
+    check_batch(len(dirs) if dirs.ndim == 3 else 1, len(ids))
+    if (dirs.ndim not in (2, 3) or dirs.shape[-2:] != (len(ids), 3)
+            or visible.shape != dirs.shape[:-1] or visible.dtype != torch.bool or visible.device != dirs.device or dc.shape != (len(rest), 1, 3) or rest.ndim != 3
             or rest.shape[2] != 3 or degree not in range(5) or (degree + 1) ** 2 > 1 + rest.shape[1]
             or any(t.device != dirs.device or t.dtype != torch.float32 for t in (dc, rest, dirs))):
         raise ValueError("Invalid indexed SH inputs")
@@ -98,15 +100,26 @@ def indexed_sh_color(ids, dirs, visible, dc, rest, degree, *, adam=None):
 @torch.no_grad()
 def try_update_density_stats(ids, tiles, radii, grad, scale, max_radii, accumulated, counts):
     """Update supported FP32 statistics in place. False lets other renderers use their native layout."""
-    n = len(grad)
+    if grad.ndim not in (2, 3):
+        return False
+    n = grad.shape[-2]
+    b = len(grad) if grad.ndim == 3 else 1
+    check_batch(b, n)
+    if scale is not None:
+        if not isinstance(scale, torch.Tensor) or scale.dtype != torch.float32 or scale.device != grad.device:
+            return False
+        if scale.shape in ((2,), (1, 2)):
+            scale = scale.reshape(1, 2).expand(b, 2)
+        elif grad.ndim == 3 and scale.shape == (b, 1, 2):
+            scale = scale[:, 0]
+        elif scale.shape != (b, 2):
+            return False
     total = len(max_radii)
     if (not grad.is_cuda or (ids is not None and len(ids) != n) or (ids is None and total != n)
-            or grad.shape != (n, 2) or tiles.shape != (n,) or radii.shape != (n,)
+            or grad.shape[-1] != 2 or tiles.shape != grad.shape[:-1] or radii.shape != tiles.shape
             or tiles.dtype != torch.int32 or radii.dtype != torch.int32
             or max_radii.shape != (total,) or accumulated.numel() != total or counts.numel() != total
             or not all(t.is_contiguous() for t in (max_radii, accumulated, counts))
-            or (scale is not None and (not isinstance(scale, torch.Tensor) or scale.shape not in ((2,), (1, 2))
-                                       or scale.dtype != torch.float32 or scale.device != grad.device))
             or any(t.device != grad.device for t in (tiles, radii, max_radii, accumulated, counts))
             or any(t.dtype != torch.float32 for t in (grad, max_radii, accumulated, counts))):
         return False
@@ -114,6 +127,6 @@ def try_update_density_stats(ids, tiles, radii, grad, scale, max_radii, accumula
         _check_rows(ids, grad)
     buffers = (ids, tiles.contiguous(), radii.contiguous(), grad.contiguous(),
                scale.contiguous() if scale is not None else None, max_radii, accumulated, counts)
-    _launch("stats", grad, buffers, n)
+    _launch("stats", grad, buffers, n, b)
     torch.autograd.graph.increment_version((max_radii, accumulated, counts))
     return True

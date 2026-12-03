@@ -3,16 +3,17 @@
 __global__ void rgb_removal_kernel(const float2* centers, const float3* conics, const float* opacities,
                                   const float3* colors, const int* offsets, const int* ids,
                                   const float* image, const long long* rows, float* scores,
-                                  int width, int height, int pairs, int phase) {
+                                  int width, int height, int pairs, int phase, int n) {
     const int x = 4 * (blockIdx.x * blockDim.x + threadIdx.x) + (phase & 3);
     const int y = 4 * (blockIdx.y * blockDim.y + threadIdx.y) + (phase >> 2);
     if (x >= width || y >= height)
         return;
 
     const int tiles_x = (width + 15) / 16;
-    const int tile = (y / 16) * tiles_x + x / 16;
     const int tiles = tiles_x * ((height + 15) / 16);
-    const int end = tile + 1 == tiles ? pairs : offsets[tile + 1];
+    const int tile = blockIdx.z * tiles + (y / 16) * tiles_x + x / 16;
+    image += static_cast<long long>(blockIdx.z) * 3 * width * height;
+    const int end = tile + 1 == gridDim.z * tiles ? pairs : offsets[tile + 1];
     const int pixel = y * width + x;
     const int area = width * height;
     float3 remaining{image[pixel], image[pixel + area], image[pixel + 2 * area]};
@@ -40,7 +41,8 @@ __global__ void rgb_removal_kernel(const float2* centers, const float3* conics, 
                            factor * (transmission * rgb.z - remaining.z)};
         const float energy = delta.x * delta.x + delta.y * delta.y + delta.z * delta.z;
         // Reserve score zero for Gaussians that did not contribute to any sampled pixel.
-        atomicAdd(scores + (rows ? rows[g] : g), fmaxf(energy, 1e-12f));
+        const int row = g - blockIdx.z * n;
+        atomicAdd(scores + (rows ? rows[row] : row), fmaxf(energy, 1e-12f));
         const float weight = alpha * transmission;
         remaining.x -= weight * rgb.x;
         remaining.y -= weight * rgb.y;
@@ -52,9 +54,9 @@ __global__ void rgb_removal_kernel(const float2* centers, const float3* conics, 
 extern "C" int rgb_removal(const float2* centers, const float3* conics, const float* opacities,
                            const float3* colors, const int* offsets, const int* ids, const float* image,
                            const long long* rows, float* scores, int width, int height, int pairs,
-                           int phase, cudaStream_t stream) {
-    const dim3 block(8, 8), grid((width + 31) / 32, (height + 31) / 32);
+                           int phase, int cameras, int n, cudaStream_t stream) {
+    const dim3 block(8, 8), grid((width + 31) / 32, (height + 31) / 32, cameras);
     rgb_removal_kernel<<<grid, block, 0, stream>>>(centers, conics, opacities, colors, offsets, ids, image,
-                                                 rows, scores, width, height, pairs, phase);
+                                                 rows, scores, width, height, pairs, phase, n);
     return cudaGetLastError();
 }

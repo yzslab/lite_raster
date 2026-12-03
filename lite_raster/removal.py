@@ -2,6 +2,7 @@
 
 import torch
 
+from ._batch import broadcast, check_batch
 from .backend import check_launch, gpu_cc, library, pointer
 
 
@@ -9,15 +10,22 @@ from .backend import check_launch, gpu_cc, library, pointer
 def accumulate_rgb_removal(xy, conics, opacities, colors, offsets, ids, image, rows, scores, image_size, phase):
     """Add removal scores for one phase of a 4×4 pixel grid into model rows."""
     w, h = image_size
-    n = xy.shape[0]
+    if xy.ndim not in (2, 3):
+        raise ValueError("Expected xy [N,2] or [B,N,2]")
+    prefix, n = xy.shape[:-2], xy.shape[-2]
+    b = len(xy) if prefix else 1
+    check_batch(b, n)
+    if prefix:
+        opacities = broadcast(opacities, b, (n,)).contiguous()
+        colors = broadcast(colors, b, (n,3)).contiguous()
     tiles = ((h + 15) // 16) * ((w + 15) // 16)
     if not xy.is_cuda or w <= 0 or h <= 0 or not 0 <= phase < 16:
         raise ValueError("RGB removal scores require CUDA and a valid image size and sampling phase.")
     for tensor, size, dtype in (
-        (xy, (n, 2), torch.float32), (conics, (n, 3), torch.float32),
-        (opacities, (n,), torch.float32), (colors, (n, 3), torch.float32),
-        (offsets, (tiles,), torch.int32), (ids, (ids.numel(),), torch.int32),
-        (image, (3, h, w), torch.float32), (scores, (scores.numel(),), torch.float32),
+        (xy, (*prefix, n, 2), torch.float32), (conics, (*prefix, n, 3), torch.float32),
+        (opacities, (*prefix, n), torch.float32), (colors, (*prefix, n, 3), torch.float32),
+        (offsets, (b*tiles,), torch.int32), (ids, (ids.numel(),), torch.int32),
+        (image, (*prefix, 3, h, w), torch.float32), (scores, (scores.numel(),), torch.float32),
     ):
         shape = (tensor.numel(),) if tensor is offsets else tensor.shape
         if shape != size or tensor.dtype != dtype or tensor.device != xy.device or not tensor.is_contiguous():
@@ -33,4 +41,4 @@ def accumulate_rgb_removal(xy, conics, opacities, colors, offsets, ids, image, r
         stream = torch.cuda.current_stream(xy.device).cuda_stream
         lib = library("rgb_removal", gpu_cc(xy.device))
         inputs = (xy, conics, opacities, colors, offsets, ids, image, rows, scores)
-        check_launch(lib.rgb_removal(*(pointer(t) for t in inputs), w, h, ids.numel(), phase, stream))
+        check_launch(lib.rgb_removal(*(pointer(t) for t in inputs), w, h, ids.numel(), phase, b, n, stream))

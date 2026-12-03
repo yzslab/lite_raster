@@ -69,7 +69,7 @@ struct Buffers {
     uint8_t *gate;     // Three clamp-derivative bits.
 };
 
-template<int Degree, bool Backward>
+template<int Degree, bool Backward, bool Add = false>
 __device__ void evaluate(Buffers a, int i, int capacity, float *dc, float *rest) {
     int64_t offset = int64_t(i) * 3;
     constexpr int active = (Degree + 1) * (Degree + 1);
@@ -89,12 +89,17 @@ __device__ void evaluate(Buffers a, int i, int capacity, float *dc, float *rest)
     for (int c = 0; c < 3; ++c) {
         if constexpr (Backward) {
             float grad = (gate & (1 << c)) ? a.rgb[offset + c] : 0.f;
-            if (dc) dc[c] = dc_basis * grad;
+            if (dc) {
+                float value = dc_basis * grad;
+                dc[c] = Add ? dc[c] + value : value;
+            }
             if (rest) {
                 #pragma unroll
                 for (int k = 1; k < active; ++k) {
                     float basis = visible ? b[k] : 0.f;
-                    rest[(k - 1) * 3 + c] = (k < 4 ? band1_scale * basis : basis) * grad;
+                    float value = (k < 4 ? band1_scale * basis : basis) * grad;
+                    float &dst = rest[(k - 1) * 3 + c];
+                    dst = Add ? dst + value : value;
                 }
             }
         } else {
@@ -113,22 +118,34 @@ __device__ void evaluate(Buffers a, int i, int capacity, float *dc, float *rest)
         }
     }
     if constexpr (Backward) {
-        if (rest)
-            for (int k = (active - 1) * 3; k < (capacity - 1) * 3; ++k) rest[k] = 0.f;
+        if constexpr (!Add)
+            if (rest)
+                for (int k = (active - 1) * 3; k < (capacity - 1) * 3; ++k) rest[k] = 0.f;
     } else if (a.gate) {
         a.gate[i] = gate;
     }
 }
 
 template<int Degree, bool Backward>
-__global__ void direct_kernel(Buffers a, int n, int capacity, bool packed) {
+__device__ void evaluate_views(Buffers a, int i, int n, int cameras, int capacity, float *dc, float *rest) {
+    if constexpr (Backward) {
+        evaluate<Degree, true>(a, i, capacity, dc, rest);
+        for (int c = 1; c < cameras; ++c)
+            evaluate<Degree, true, true>(a, c * n + i, capacity, dc, rest);
+    } else {
+        evaluate<Degree, false>(a, blockIdx.y * n + i, capacity, dc, rest);
+    }
+}
+
+template<int Degree, bool Backward>
+__global__ void direct_kernel(Buffers a, int n, int capacity, bool packed, int cameras) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     int64_t offset = int64_t(i) * 3;
     float *dc = a.dc ? a.dc + offset * (packed ? capacity : 1) : nullptr;
     float *rest = packed ? (dc ? dc + 3 : nullptr)
                          : (a.rest ? a.rest + offset * (capacity - 1) : nullptr);
-    evaluate<Degree, Backward>(a, i, capacity, dc, rest);
+    evaluate_views<Degree, Backward>(a, i, n, cameras, capacity, dc, rest);
 }
 
 constexpr int threads = 128;
@@ -170,7 +187,7 @@ __device__ void transfer(float *tile, float *global, int rows, unsigned visible)
 }
 
 template<int Degree, bool Backward, int Capacity, bool Packed>
-__global__ void tiled_kernel(Buffers a, int n) {
+__global__ void tiled_kernel(Buffers a, int n, int cameras) {
     constexpr int width = (Packed ? Capacity : Capacity - 1) * 3;
     constexpr int pitch = width | 1;
     __shared__ __align__(16) float storage[threads / warp][warp * pitch];
@@ -184,7 +201,7 @@ __global__ void tiled_kernel(Buffers a, int n) {
     if (global) global += int64_t(first) * width;
 
     if constexpr (!Backward) {
-        unsigned visible = __ballot_sync(0xffffffff, i < n && (!a.visible || a.visible[i]));
+        unsigned visible = __ballot_sync(0xffffffff, i < n && (!a.visible || a.visible[blockIdx.y * n + i]));
         transfer<width, pitch, false>(tile, global, rows, visible);
         __syncwarp();
     }
@@ -192,7 +209,7 @@ __global__ void tiled_kernel(Buffers a, int n) {
         float *local = tile + lane * pitch;
         float *dc = Packed ? local : (a.dc ? a.dc + int64_t(i) * 3 : nullptr);
         float *rest = global ? (Packed ? local + 3 : local) : nullptr;
-        evaluate<Degree, Backward>(a, i, Capacity, dc, rest);
+        evaluate_views<Degree, Backward>(a, i, n, cameras, Capacity, dc, rest);
     }
     if constexpr (Backward) {
         __syncwarp();
@@ -201,49 +218,49 @@ __global__ void tiled_kernel(Buffers a, int n) {
 }
 
 template<int Degree, bool Backward, int Capacity>
-bool try_tiled(Buffers a, int n, int blocks, bool packed, cudaStream_t stream) {
+bool try_tiled(Buffers a, int n, dim3 blocks, bool packed, cudaStream_t stream, int cameras) {
     constexpr int active = (Degree + 1) * (Degree + 1);
     // Backward also writes the inactive bands; a contiguous store is valuable
     // during degree warmup. Forward can skip their reads via the direct kernel.
     if constexpr (active == Capacity || (Backward && active < Capacity)) {
         if (packed)
-            tiled_kernel<Degree, Backward, Capacity, true><<<blocks, threads, 0, stream>>>(a, n);
+            tiled_kernel<Degree, Backward, Capacity, true><<<blocks, threads, 0, stream>>>(a, n, cameras);
         else
-            tiled_kernel<Degree, Backward, Capacity, false><<<blocks, threads, 0, stream>>>(a, n);
+            tiled_kernel<Degree, Backward, Capacity, false><<<blocks, threads, 0, stream>>>(a, n, cameras);
         return true;
     }
     return false;
 }
 
 template<int Degree, bool Backward>
-void launch(Buffers a, int n, int capacity, bool packed, cudaStream_t stream) {
-    int blocks = (n - 1) / threads + 1;
+void launch(Buffers a, int n, int capacity, bool packed, cudaStream_t stream, int cameras) {
+    dim3 blocks((n - 1) / threads + 1, Backward ? 1 : cameras);
     switch (capacity) {
-        case 4: if (try_tiled<Degree, Backward, 4>(a, n, blocks, packed, stream)) return; break;
-        case 9: if (try_tiled<Degree, Backward, 9>(a, n, blocks, packed, stream)) return; break;
-        case 16: if (try_tiled<Degree, Backward, 16>(a, n, blocks, packed, stream)) return; break;
-        case 25: if (try_tiled<Degree, Backward, 25>(a, n, blocks, packed, stream)) return; break;
+        case 4: if (try_tiled<Degree, Backward, 4>(a, n, blocks, packed, stream, cameras)) return; break;
+        case 9: if (try_tiled<Degree, Backward, 9>(a, n, blocks, packed, stream, cameras)) return; break;
+        case 16: if (try_tiled<Degree, Backward, 16>(a, n, blocks, packed, stream, cameras)) return; break;
+        case 25: if (try_tiled<Degree, Backward, 25>(a, n, blocks, packed, stream, cameras)) return; break;
     }
-    direct_kernel<Degree, Backward><<<blocks, threads, 0, stream>>>(a, n, capacity, packed);
+    direct_kernel<Degree, Backward><<<blocks, threads, 0, stream>>>(a, n, capacity, packed, cameras);
 }
 
 template<int Degree>
-void dispatch(Buffers a, int n, int capacity, bool packed, cudaStream_t stream, bool backward) {
-    if (backward) launch<Degree, true>(a, n, capacity, packed, stream);
-    else launch<Degree, false>(a, n, capacity, packed, stream);
+void dispatch(Buffers a, int n, int capacity, bool packed, cudaStream_t stream, bool backward, int cameras) {
+    if (backward) launch<Degree, true>(a, n, capacity, packed, stream, cameras);
+    else launch<Degree, false>(a, n, capacity, packed, stream, cameras);
 }
 } // namespace
 
-extern "C" int sh_color(void **p, int n, int degree, int capacity, bool packed, cudaStream_t stream, bool backward) {
+extern "C" int sh_color(void **p, int n, int degree, int capacity, bool packed, cudaStream_t stream, bool backward, int cameras) {
     if (!n) return cudaSuccess;
     Buffers a{(const float3 *)p[0], (float *)p[1], (float *)p[2],
               (const bool *)p[3], (float *)p[4], (uint8_t *)p[5]};
     switch (degree) {
-        case 0: dispatch<0>(a, n, capacity, packed, stream, backward); break;
-        case 1: dispatch<1>(a, n, capacity, packed, stream, backward); break;
-        case 2: dispatch<2>(a, n, capacity, packed, stream, backward); break;
-        case 3: dispatch<3>(a, n, capacity, packed, stream, backward); break;
-        case 4: dispatch<4>(a, n, capacity, packed, stream, backward); break;
+        case 0: dispatch<0>(a, n, capacity, packed, stream, backward, cameras); break;
+        case 1: dispatch<1>(a, n, capacity, packed, stream, backward, cameras); break;
+        case 2: dispatch<2>(a, n, capacity, packed, stream, backward, cameras); break;
+        case 3: dispatch<3>(a, n, capacity, packed, stream, backward, cameras); break;
+        case 4: dispatch<4>(a, n, capacity, packed, stream, backward, cameras); break;
         default: return cudaErrorInvalidValue;
     }
     return cudaGetLastError();

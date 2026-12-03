@@ -20,20 +20,20 @@ void check(int status) {
 std::array<Tensor, 4> encode(const ProjectionArgs& args, const Tensor& radii, const float* conics,
                              const float* opacity, int tile, cudaStream_t stream) {
     int width = (args.w - 1) / tile + 1, height = (args.h - 1) / tile + 1;
-    TORCH_CHECK(int64_t(width) * height <= INT_MAX, "Tile IDs exceed int32");
+    TORCH_CHECK(int64_t(width) * height * args.cameras <= INT_MAX, "Tile IDs exceed int32");
     Tensor counts = at::empty_like(radii), ends;
-    TilePairs pairs{opacity, counts.data_ptr<int>(), nullptr, nullptr, tile, width, height};
+    TilePairs pairs{opacity, counts.data_ptr<int>(), nullptr, nullptr, tile, width, height, args.n};
     auto intersect = [&](const int64_t* end_ptr) {
-        check(intersect_tiles(&pairs, args.n, static_cast<const float2*>(args.out[1]), radii.data_ptr<int>(),
+        check(intersect_tiles(&pairs, args.cameras * args.n, static_cast<const float2*>(args.out[1]), radii.data_ptr<int>(),
                               static_cast<const float*>(args.out[2]), conics, end_ptr, stream));
     };
 
     int64_t length = 0;
     if (args.n) {
         intersect(nullptr);
-        ends = counts.view({args.n}).cumsum(0, at::kLong);
+        ends = counts.reshape({-1}).cumsum(0, at::kLong);
         // Exact-sized lists need a single host read of the last prefix sum.
-        length = ends.select(0, args.n - 1).item<int64_t>();
+        length = ends.select(0, ends.numel() - 1).item<int64_t>();
         TORCH_CHECK(length >= 0 && length <= INT_MAX, "Tile intersections exceed int32");
     }
     auto keys = at::empty({length}, radii.options().dtype(at::kLong));
@@ -45,7 +45,7 @@ std::array<Tensor, 4> encode(const ProjectionArgs& args, const Tensor& radii, co
         auto alt_keys = at::empty_like(keys);
         auto alt_ids = at::empty_like(ids);
         int bits = 32, selected = 0;
-        for (unsigned v = width * height - 1; v; v >>= 1) ++bits;
+        for (unsigned v = args.cameras * width * height - 1; v; v >>= 1) ++bits;
         size_t bytes = 0;
         auto sort = [&](void* scratch) {
             check(sort_pairs(scratch, &bytes, pairs.keys, alt_keys.data_ptr<int64_t>(),
@@ -59,8 +59,8 @@ std::array<Tensor, 4> encode(const ProjectionArgs& args, const Tensor& radii, co
             ids = alt_ids;
         }
     }
-    auto offsets = at::empty({1, height, width}, radii.options());
-    check(encode_offsets(keys.data_ptr<int64_t>(), length, offsets.data_ptr<int>(), width * height, stream));
+    auto offsets = at::empty({args.cameras, height, width}, radii.options());
+    check(encode_offsets(keys.data_ptr<int64_t>(), length, offsets.data_ptr<int>(), args.cameras * width * height, stream));
     return {counts, keys, ids, offsets};
 }
 
@@ -82,6 +82,7 @@ std::array<Tensor, 4> project_encode(const std::array<Tensor, 6>& inputs, const 
     for (size_t i = 0; i < out.size(); ++i)
         if (out[i]) args.out[i] = out[i]->data_ptr();
     args.n = inputs[0].size(0);
+    args.cameras = inputs[3].size(0);
     args.w = w;
     args.h = h;
     args.eps = eps;
@@ -97,8 +98,8 @@ std::array<Tensor, 4> project_encode(const std::array<Tensor, 6>& inputs, const 
     }
 
     if constexpr (Precise) {
-        Tensor effective = adam_opacity ? *adam_opacity : alpha.value().view({args.n});
-        if (!adam_opacity && out[7]) effective = effective * out[7]->view({args.n});
+        Tensor effective = adam_opacity ? *adam_opacity : alpha.value().reshape_as(*out[0]);
+        if (!adam_opacity && out[7]) effective = effective * (*out[7]);
         return encode(args, *out[0], static_cast<const float*>(args.out[3]), effective.data_ptr<float>(), tile, stream);
     } else {
         return encode(args, *out[0], nullptr, nullptr, tile, stream);

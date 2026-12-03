@@ -1,4 +1,4 @@
-"""Fused RGB reconstruction loss with sliding-window or tile SSIM for one FP32 CUDA image."""
+"""Fused RGB reconstruction loss with sliding-window or tile SSIM for FP32 CUDA images."""
 
 import torch
 
@@ -49,23 +49,29 @@ class _JointLoss(torch.autograd.Function):
         return grad_image, None, None, None, None
 
 
-def _validate_images(image, target):
-    if (image.ndim != 3 or not image.numel() or image.shape != target.shape or not image.is_cuda
+def _planes(image, target):
+    if (image.ndim not in (3, 4) or not image.numel() or image.shape != target.shape or not image.is_cuda
             or image.device != target.device or image.dtype != torch.float32 or target.dtype != image.dtype
             or target.requires_grad):
-        raise ValueError("Expected matching nonempty float32 CUDA [C,H,W] images and a fixed target")
+        raise ValueError("Expected matching nonempty FP32 CUDA CHW or BCHW images and a fixed target")
+    h, w = image.shape[-2:]
+    c = image.numel() // (h * w)
+    if image.numel() >= 2**31 or c > 65535 or (h + 15) // 16 > 65535:
+        raise ValueError("Image exceeds CUDA loss indexing or grid limits")
+    return image.reshape(c, h, w), target.reshape(c, h, w)
 
 
 def fused_l1_ssim(image, target, weight=0.2, *, return_pixel_errors=False, rgb_diff_loss="l1", lambda_l2=2.5):
-    """Return weighted loss, mean RGB error and mean 11×11 SSIM, optionally followed by the CHW error map.
+    """Return weighted loss, mean RGB error and mean 11×11 SSIM, optionally followed by the input-shaped error map.
 
     For residual d, RGB error is |d| ("l1"), d² ("l2"), or |d| + lambda_l2 * d² ("l1+l2").
     All outputs support gradients with respect to the image. The target is fixed.
     """
-    _validate_images(image, target)
+    shape = image.shape
+    image, target = _planes(image, target)
     outputs = _JointLoss.apply(image.contiguous(), target.contiguous(), weight, return_pixel_errors,
                                _rgb_spec(rgb_diff_loss, lambda_l2))
-    return outputs if return_pixel_errors else outputs[:3]
+    return (*outputs[:3], outputs[3].reshape(shape)) if return_pixel_errors else outputs[:3]
 
 
 def _launch_tile(tensors, offset, weight, rgb_spec, backward):
@@ -115,12 +121,13 @@ def fused_tile_l1_ssim(image, target, weight=0.2, *, step=0, return_pixel_errors
 
     Pass the training step to shift the window grid through all 256 offsets.
     """
-    _validate_images(image, target)
+    shape = image.shape
+    image, target = _planes(image, target)
     # 73 is coprime to 256, so this visits every origin without using training RNG.
     phase = (int(step) * 73) % 256
     offset = (phase % 16, phase // 16)
-    if image.numel() >= 2**31 or image.shape[0] > 65535 or (image.shape[1] + offset[1] + 15) // 16 > 65535:
+    if (image.shape[1] + offset[1] + 15) // 16 > 65535:
         raise ValueError("Image exceeds CUDA tile loss indexing or grid limits")
     outputs = _TileLoss.apply(image.contiguous(), target.contiguous(), weight, offset, return_pixel_errors,
                               _rgb_spec(rgb_diff_loss, lambda_l2))
-    return outputs if return_pixel_errors else outputs[:3]
+    return (*outputs[:3], outputs[3].reshape(shape)) if return_pixel_errors else outputs[:3]

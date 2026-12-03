@@ -63,6 +63,10 @@ __global__ void depth_normal_forward(const float* depth, const float* K, int wid
     const int index = blockIdx.x * block_size + threadIdx.x;
     if (index >= width * height) return;
     const int x = index % width, y = index / width;
+    const long long base = static_cast<long long>(blockIdx.y) * width * height;
+    depth += base;
+    K += blockIdx.y * 9;
+    normals += base;
     normals[index] = interior(x, y, width, height)
         ? read_stencil(depth, CameraRays(K), width, x, y).normal : float3{};
 }
@@ -72,7 +76,11 @@ __global__ void depth_normal_backward(const float* depth, const float* K, const 
     const int index = blockIdx.x * block_size + threadIdx.x;
     if (index >= width * height) return;
     const int x = index % width, y = index / width;
-    const CameraRays camera(K);
+    const long long base = static_cast<long long>(blockIdx.y) * width * height;
+    depth += base;
+    gradient += base;
+    depth_gradient += base;
+    const CameraRays camera(K + blockIdx.y * 9);
     const float3 ray = camera.at(x, y);
     float result = 0.f;
     // This depth is the up, down, left, or right point in one of four adjacent stencils.
@@ -97,12 +105,12 @@ __global__ void depth_normal_backward(const float* depth, const float* K, const 
 }  // namespace
 
 extern "C" int launch_depth_normal(const float* depth, const float* K, const float3* gradient,
-                                   int width, int height, float* output, cudaStream_t stream) {
+                                   int width, int height, float* output, int cameras, cudaStream_t stream) {
     const int blocks = (width * height - 1) / block_size + 1;
     if (gradient) {
-        depth_normal_backward<<<blocks, block_size, 0, stream>>>(depth, K, gradient, width, height, output);
+        depth_normal_backward<<<dim3(blocks, cameras), block_size, 0, stream>>>(depth, K, gradient, width, height, output);
     } else {
-        depth_normal_forward<<<blocks, block_size, 0, stream>>>(depth, K, width, height, reinterpret_cast<float3*>(output));
+        depth_normal_forward<<<dim3(blocks, cameras), block_size, 0, stream>>>(depth, K, width, height, reinterpret_cast<float3*>(output));
     }
     return cudaGetLastError();
 }

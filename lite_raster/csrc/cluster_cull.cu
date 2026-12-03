@@ -39,27 +39,11 @@ __device__ float upper(float3 p, const float *view, float3 c, float3 e) {
     return dot3(n, c) + t + extent + 4.e-6f * (error + extent + 1.f);
 }
 
-__global__ void cull(const float3 *means, const float3 *scales, const int64_t *order, const float *view,
-                     const float *k, int n, int size, int w, int h, float eps, bool *visible) {
-    using Reduce = cub::BlockReduce<Bounds, Threads>;
-    __shared__ typename Reduce::TempStorage shared;
-    float3 inf = make_float3(INFINITY, INFINITY, INFINITY);
-    Bounds b{inf, make_float3(-INFINITY, -INFINITY, -INFINITY), 0.f};
-    int start = blockIdx.x * size;
-    for (int i = start + threadIdx.x; i < start + min(size, n - start); i += Threads) {
-        int row = order[i];
-        float3 x = means[row], s = scales[row];
-        b = Union{}(b, {x, x, fmaxf(fabsf(s.x), fmaxf(fabsf(s.y), fabsf(s.z)))});
-    }
-    b = Reduce(shared).Reduce(b, Union{});
-    if (threadIdx.x != 0)
-        return;
-    float3 c = make_float3(.5f * (b.hi.x + b.lo.x), .5f * (b.hi.y + b.lo.y), .5f * (b.hi.z + b.lo.z));
-    float3 e = make_float3(.5f * (b.hi.x - b.lo.x), .5f * (b.hi.y - b.lo.y), .5f * (b.hi.z - b.lo.z));
+__device__ bool in_frustum(float3 c, float3 e, float max_scale, const float *view,
+                           const float *k, int w, int h, float eps) {
     float fx = k[0], fy = k[4], cx = k[2], cy = k[5];
     if (fx <= 0.f || fy <= 0.f) {
-        visible[blockIdx.x] = true;
-        return;
+        return true;
     }
     float lx = (fmaxf(fabsf(cx), fabsf(w - cx)) + .15f * w) / fx;
     float ly = (fmaxf(fabsf(cy), fabsf(h - cy)) + .15f * h) / fy;
@@ -75,7 +59,7 @@ __global__ void cull(const float3 *means, const float3 *scales, const int64_t *o
     }
     // radius*z <= 3*smax*||R||*max(fx,fy)*sqrt(1+lx^2+ly^2) + pad*z.
     // pad covers the blur, the .01 discriminant floor, and pixel rounding.
-    float support = 3.01f * b.scale * fmaxf(fx, fy) * sqrtf(stretch2 * (1.f + lx * lx + ly * ly));
+    float support = 3.01f * max_scale * fmaxf(fx, fy) * sqrtf(stretch2 * (1.f + lx * lx + ly * ly));
     float pad = 1.01f + 3.01f * sqrtf(fmaxf(0.f, eps) + .1f);
     bool outside = upper(make_float3(0, 0, 1), view, c, e) < .01f ||
                    upper(make_float3(0, 0, -1), view, c, e) < -1.e10f ||
@@ -83,14 +67,40 @@ __global__ void cull(const float3 *means, const float3 *scales, const int64_t *o
                    upper(make_float3(-fx, 0, w - cx + pad), view, c, e) < -support ||
                    upper(make_float3(0, fy, cy + pad), view, c, e) < -support ||
                    upper(make_float3(0, -fy, h - cy + pad), view, c, e) < -support;
-    visible[blockIdx.x] = !outside;
+    return !outside;
+}
+
+__global__ void cull(const float3 *means, const float3 *scales, const int64_t *order, const float *view,
+                     const float *k, int n, int size, int w, int h, int cameras, float eps, bool *visible) {
+    using Reduce = cub::BlockReduce<Bounds, Threads>;
+    __shared__ typename Reduce::TempStorage shared;
+    float3 inf = make_float3(INFINITY, INFINITY, INFINITY);
+    Bounds b{inf, make_float3(-INFINITY, -INFINITY, -INFINITY), 0.f};
+    int start = blockIdx.x * size;
+    for (int i = start + threadIdx.x; i < start + min(size, n - start); i += Threads) {
+        int row = order[i];
+        float3 x = means[row], s = scales[row];
+        b = Union{}(b, {x, x, fmaxf(fabsf(s.x), fmaxf(fabsf(s.y), fabsf(s.z)))});
+    }
+    b = Reduce(shared).Reduce(b, Union{});
+    if (threadIdx.x != 0)
+        return;
+    float3 c = make_float3(.5f * (b.hi.x + b.lo.x), .5f * (b.hi.y + b.lo.y), .5f * (b.hi.z + b.lo.z));
+    float3 e = make_float3(.5f * (b.hi.x - b.lo.x), .5f * (b.hi.y - b.lo.y), .5f * (b.hi.z - b.lo.z));
+    for (int camera = 0; camera < cameras; ++camera) {
+        if (in_frustum(c, e, b.scale, view + 16*camera, k + 9*camera, w, h, eps)) {
+            visible[blockIdx.x] = true;
+            return;
+        }
+    }
+    visible[blockIdx.x] = false;
 }
 } // namespace
 
 extern "C" int cluster_cull(const float3 *means, const float3 *scales, const int64_t *order,
-                            const float *view, const float *k, int n, int size, int w, int h, float eps,
+                            const float *view, const float *k, int n, int size, int w, int h, int cameras, float eps,
                             bool *visible, cudaStream_t stream) {
-    cull<<<1 + (n - 1) / size, Threads, 0, stream>>>(means, scales, order, view, k, n, size, w, h, eps,
+    cull<<<1 + (n - 1) / size, Threads, 0, stream>>>(means, scales, order, view, k, n, size, w, h, cameras, eps,
                                                      visible);
     return cudaGetLastError();
 }

@@ -55,7 +55,7 @@ template <int Degree> __global__ void indexed_sh(Buffers a, const int64_t *ids, 
     if (first >= n)
         return;
     int row = i < n ? ids[i] : 0;
-    bool vis = i < n && a.visible[i];
+    bool vis = i < n && a.visible[blockIdx.y * n + i];
     unsigned mask = __ballot_sync(0xffffffff, vis);
     float *tile = storage[threadIdx.x / 32];
     if constexpr (width) {
@@ -68,19 +68,23 @@ template <int Degree> __global__ void indexed_sh(Buffers a, const int64_t *ids, 
         __syncwarp();
     }
     if (i < n)
-        evaluate<Degree, false>(a, i, capacity, a.dc + int64_t(row) * 3, tile + lane * pitch);
+        evaluate<Degree, false>(a, blockIdx.y * n + i, capacity, a.dc + int64_t(row) * 3, tile + lane * pitch);
 }
 
 __global__ void update_stats(const int64_t *ids, int n, const int *tiles, const int *radii, const float2 *grad,
-                             const float *scale, float *maxrad, float *acc, float *den) {
+                             const float *scale, float *maxrad, float *acc, float *den, int cameras) {
     int i = blockDim.x * blockIdx.x + threadIdx.x;
-    if (i >= n || tiles[i] <= 0)
-        return;
+    if (i >= n) return;
     int row = ids ? ids[i] : i;
-    float dx = grad[i].x * (scale ? scale[0] : 1.f), dy = grad[i].y * (scale ? scale[1] : 1.f);
-    maxrad[row] = fmaxf(maxrad[row], float(radii[i]));
-    acc[row] += sqrtf(dx * dx + dy * dy);
-    den[row] += 1.f;
+    for (int camera = 0; camera < cameras; ++camera) {
+        int j = camera*n + i;
+        if (tiles[j] <= 0) continue;
+        float dx = grad[j].x * (scale ? scale[2*camera] : 1.f);
+        float dy = grad[j].y * (scale ? scale[2*camera+1] : 1.f);
+        maxrad[row] = fmaxf(maxrad[row], float(radii[j]));
+        acc[row] += sqrtf(dx * dx + dy * dy);
+        den[row] += 1.f;
+    }
 }
 } // namespace
 extern "C" int geometry(void **p, int n, bool back, cudaStream_t st) {
@@ -96,14 +100,14 @@ extern "C" int geometry(void **p, int n, bool back, cudaStream_t st) {
             (float *)p[6], (float3 *)p[7], (float4 *)p[8], (float *)p[9]);
     return cudaGetLastError();
 }
-extern "C" int colors(void **p, int n, int degree, int capacity, cudaStream_t st) {
+extern "C" int colors(void **p, int n, int degree, int capacity, int cameras, cudaStream_t st) {
     if (!n)
         return 0;
     Buffers a{(const float3 *)p[0], (float *)p[1], (float *)p[2],
               (const bool *)p[3],   (float *)p[4], (uint8_t *)p[5]};
 #define SH(D)                                                                                                  \
     case D:                                                                                                    \
-        indexed_sh<D><<<(n + 127) / 128, 128, 0, st>>>(a, (int64_t *)p[6], n, capacity);                       \
+        indexed_sh<D><<<dim3((n + 127) / 128, cameras), 128, 0, st>>>(a, (int64_t *)p[6], n, capacity);                       \
         break
     switch (degree) {
         SH(0);
@@ -116,11 +120,11 @@ extern "C" int colors(void **p, int n, int degree, int capacity, cudaStream_t st
     }
     return cudaGetLastError();
 }
-extern "C" int stats(void **p, int n, cudaStream_t st) {
+extern "C" int stats(void **p, int n, int cameras, cudaStream_t st) {
     if (n)
         update_stats<<<(n + 127) / 128, 128, 0, st>>>((int64_t *)p[0], n, (int *)p[1], (int *)p[2],
                                                       (float2 *)p[3], (float *)p[4], (float *)p[5],
-                                                      (float *)p[6], (float *)p[7]);
+                                                      (float *)p[6], (float *)p[7], cameras);
     return cudaGetLastError();
 }
 
@@ -130,7 +134,7 @@ namespace {
 struct ColorGroups { lite_raster::AdamGroup dc, rest; };
 
 template<int Degree>
-__global__ void color_backward_step(Buffers a, const int64_t *ids, ColorGroups groups, int n, int capacity) {
+__global__ void color_backward_step(Buffers a, const int64_t *ids, ColorGroups groups, int n, int capacity, int cameras) {
     constexpr int bands = (Degree + 1) * (Degree + 1);
     constexpr int active_width = (bands - 1) * 3, pitch = active_width | 1;
     __shared__ float tile[4][32][pitch];
@@ -140,7 +144,7 @@ __global__ void color_backward_step(Buffers a, const int64_t *ids, ColorGroups g
     int row = i < n ? ids[i] : 0;
     if (i < n) {
         float dc[3];
-        evaluate<Degree, true>(a, i, bands, dc, tile[warp_id][lane]);
+        evaluate_views<Degree, true>(a, i, n, cameras, bands, dc, tile[warp_id][lane]);
         for (int c = 0; c < 3; ++c) adam_update(groups.dc, int64_t(row)*3+c, dc[c]);
     }
     __syncwarp();
@@ -158,11 +162,11 @@ __global__ void color_backward_step(Buffers a, const int64_t *ids, ColorGroups g
 } // namespace
 
 extern "C" int colors_adam(void **p, const lite_raster::AdamGroup *groups, int n, int degree,
-                           int capacity, cudaStream_t stream) {
+                           int capacity, int cameras, cudaStream_t stream) {
     if (!n) return cudaSuccess;
     Buffers a{(const float3 *)p[1], nullptr, nullptr, nullptr, (float *)p[3], (uint8_t *)p[2]};
     ColorGroups sh{groups[0], groups[1]};
-#define STEP(d) case d: color_backward_step<d><<<(n+127)/128,128,0,stream>>>(a,(int64_t *)p[0],sh,n,capacity); break
+#define STEP(d) case d: color_backward_step<d><<<(n+127)/128,128,0,stream>>>(a,(int64_t *)p[0],sh,n,capacity,cameras); break
     switch (degree) {
         STEP(0); STEP(1); STEP(2); STEP(3); STEP(4);
         default: return cudaErrorInvalidValue;

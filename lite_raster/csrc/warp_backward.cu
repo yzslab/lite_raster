@@ -40,6 +40,17 @@ struct Splat {
 enum class RGBStats { Dynamic, None, Absolute };
 
 template <int D, int F, bool AbsOnly = false, RGBStats Stats = RGBStats::Dynamic> __global__ void warp_backward(Args a) {
+    if constexpr (Stats == RGBStats::Dynamic) {
+        camera_images<D>(a);
+    } else {
+        // Fixed-background RGB reads four always-present image pointers. Direct
+        // offsets keep register usage low for both one view and a camera batch.
+        const long long base = static_cast<long long>(blockIdx.z) * a.width * a.height;
+        a.cache[Last] = static_cast<int *>(a.cache[Last]) + base;
+        a.cache[Trans] = static_cast<float *>(a.cache[Trans]) + base;
+        a.dout[RGB] = static_cast<float *>(a.dout[RGB]) + D * base;
+        a.in[Background] = static_cast<float *>(a.in[Background]) + D * blockIdx.z;
+    }
     static_assert(!AbsOnly || D == 3);
     constexpr bool dynamic = Stats == RGBStats::Dynamic;
     const bool absolute_enabled = dynamic ? a.absgrad != nullptr : Stats == RGBStats::Absolute;
@@ -68,7 +79,7 @@ template <int D, int F, bool AbsOnly = false, RGBStats Stats = RGBStats::Dynamic
     const int y0 = (tile / tiles_x) * 16 + (local / (16 / group_w)) * group_h;
     const int x = x0 + lane % group_w;
     const int first_y = y0 + lane / group_w;
-    int begin = ((int *)a.in[Offsets])[tile];
+    int begin = ((int *)a.in[Offsets])[blockIdx.z * tiles_x * tiles_y + tile];
     const int *ids = (const int *)a.in[Ids];
     const float *rgb_grad = (const float *)a.dout[RGB];
     PixelState<D> pixels[PixelsPerLane] = {};
@@ -402,7 +413,7 @@ extern "C" int launch(Args *args, cudaStream_t stream, bool backward) {
     const int blocks = (tiles + WarpsPerBlock - 1) / WarpsPerBlock;
     if constexpr (CHANNELS == 3) {
         if (args->absgrad_candidates) {
-            warp_backward<CHANNELS, FLAGS, true><<<blocks, dim3(32, WarpsPerBlock), 0, stream>>>(*args);
+            warp_backward<CHANNELS, FLAGS, true><<<dim3(blocks, 1, args->cameras), dim3(32, WarpsPerBlock), 0, stream>>>(*args);
             return cudaGetLastError();
         }
     }
@@ -412,12 +423,12 @@ extern "C" int launch(Args *args, cudaStream_t stream, bool backward) {
         if (!args->moments && !args->din[Background]) {
             const dim3 threads(32, WarpsPerBlock);
             if (args->absgrad)
-                warp_backward<3, 0, false, RGBStats::Absolute><<<grid_blocks, threads, 0, stream>>>(*args);
+                warp_backward<3, 0, false, RGBStats::Absolute><<<dim3(grid_blocks, 1, args->cameras), threads, 0, stream>>>(*args);
             else
-                warp_backward<3, 0, false, RGBStats::None><<<grid_blocks, threads, 0, stream>>>(*args);
+                warp_backward<3, 0, false, RGBStats::None><<<dim3(grid_blocks, 1, args->cameras), threads, 0, stream>>>(*args);
             return cudaGetLastError();
         }
     }
-    warp_backward<CHANNELS, FLAGS><<<grid_blocks, dim3(32, WarpsPerBlock), 0, stream>>>(*args);
+    warp_backward<CHANNELS, FLAGS><<<dim3(grid_blocks, 1, args->cameras), dim3(32, WarpsPerBlock), 0, stream>>>(*args);
     return cudaGetLastError();
 }

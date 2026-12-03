@@ -13,7 +13,30 @@ struct Args {
     const bool *absgrad_candidates;
     int width, height, count;
     float *max_transmittance, *blend_weight;
+    int cameras;
 };
+
+// Images are [camera, channel, y, x]. Tile lists and Gaussian IDs already
+// index the whole batch, including HIT, candidate masks and statistics.
+template<int D>
+__device__ __forceinline__ void camera_images(Args &a) {
+    if (gridDim.z == 1) return;
+    const long long base = static_cast<long long>(blockIdx.z) * a.width * a.height;
+    #pragma unroll
+    for (int k = 0; k < NOutputs; ++k) {
+        const long long offset = base * (k == RGB ? D : k == Nrm ? 3 : 1);
+        if (a.out[k]) a.out[k] = static_cast<float *>(a.out[k]) + offset;
+        if (a.dout[k]) a.dout[k] = static_cast<float *>(a.dout[k]) + offset;
+    }
+    #pragma unroll
+    for (int k = 0; k < Hit; ++k) {
+        // All per-pixel cache entries have four-byte elements.
+        if (a.cache[k]) a.cache[k] = static_cast<char *>(a.cache[k]) + 4 * base;
+    }
+    if (a.in[K]) a.in[K] = static_cast<float *>(a.in[K]) + 9 * blockIdx.z;
+    if (a.in[Background]) a.in[Background] = static_cast<float *>(a.in[Background]) + D * blockIdx.z;
+    if (a.din[Background]) a.din[Background] = static_cast<float *>(a.din[Background]) + D * blockIdx.z;
+}
 
 __device__ inline float3 read_normal(const void *data, int pixel, int area) {
     const float *p = static_cast<const float *>(data) + pixel;

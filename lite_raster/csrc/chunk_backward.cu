@@ -225,10 +225,11 @@ template <bool Abs, bool Moments, bool MaxT, bool Weight> struct RgbReplay {
 #include "chunk_maps.cuh"
 
 template <typename Replay> __global__ void backward(Args a) {
+    camera_images<CHANNELS>(a);
     __shared__ Tile<typename Replay::Pixels> tile;
     int lane = threadIdx.x, warp = threadIdx.y;
     int x0 = blockIdx.x * 16, y0 = blockIdx.y * 16;
-    int tile_index = blockIdx.y * gridDim.x + blockIdx.x;
+    int tile_index = (blockIdx.z * gridDim.y + blockIdx.y) * gridDim.x + blockIdx.x;
     int begin = static_cast<const int *>(a.in[Offsets])[tile_index];
     for (int chunk = warp; chunk < Chunks; chunk += Warps) {
         int slot = chunk * 32 + lane;
@@ -317,7 +318,7 @@ using Replay = std::conditional_t<CHANNELS == 3 && ImageFlags == 0, RgbReplay<Ab
                                   MapReplay<CHANNELS, ImageFlags, Abs, Moments, MaxT, Weight>>;
 
 template <bool Moments> void launch_chunks(const Args *a, cudaStream_t stream) {
-    dim3 grid((a->width + 15) / 16, (a->height + 15) / 16), block(32, Warps);
+    dim3 grid((a->width + 15) / 16, (a->height + 15) / 16, a->cameras), block(32, Warps);
     if (a->absgrad)
         backward<Replay<true, Moments>><<<grid, block, 0, stream>>>(*a);
     else
@@ -325,6 +326,7 @@ template <bool Moments> void launch_chunks(const Args *a, cudaStream_t stream) {
 }
 // The background sees the final transmittance, even on empty tiles.
 __global__ void background_backward(Args a) {
+    camera_images<CHANNELS>(a);
     const int area = a.width * a.height, c = blockIdx.y;
     const int pixel = blockIdx.x * blockDim.x + threadIdx.x;
     float grad = pixel < area ? static_cast<const float *>(a.cache[Trans])[pixel] *
@@ -348,7 +350,7 @@ extern "C" int launch(const Args *a, cudaStream_t stream, bool backward_pass) {
             if (err != cudaSuccess)
                 return err;
             const int blocks = (a->width * a->height + 255) / 256;
-            background_backward<<<dim3(blocks, CHANNELS), 256, 0, stream>>>(*a);
+            background_backward<<<dim3(blocks, CHANNELS, a->cameras), 256, 0, stream>>>(*a);
         }
     }
     return cudaGetLastError();

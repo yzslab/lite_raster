@@ -1,4 +1,4 @@
-// Dense single-camera tile encoding, adapted from gsplat (see LICENSE-gsplat).
+// Dense camera-major tile encoding, adapted from gsplat (see LICENSE-gsplat).
 #include "tile_intersections.cuh"
 #include <cub/cub.cuh>
 #include <type_traits>
@@ -13,11 +13,12 @@ struct OrderedWriter {
     TilePairs pairs;
     int row;
     unsigned depth;
+    int tile_base;
     int slot;
     __device__ void span(int u, int start, int end, bool along_y) {
         for (int v = start; v < end; ++v) {
             int tile = along_y ? u * pairs.width + v : v * pairs.width + u;
-            pairs.keys[slot] = (int64_t(tile) << 32) | depth;
+            pairs.keys[slot] = (int64_t(tile_base + tile) << 32) | depth;
             pairs.ids[slot++] = row;
         }
     }
@@ -44,7 +45,8 @@ __global__ void intersections(int n, TilePairs pairs, const float2 *means, const
     if (i >= n) return;
     if (ends) {
         if (pairs.counts[i] == 0) return;
-        OrderedWriter writer{pairs, i, __float_as_uint(depths[i]), i ? static_cast<int>(ends[i-1]) : 0};
+        OrderedWriter writer{pairs, i, __float_as_uint(depths[i]),
+                             (i / pairs.points_per_camera) * pairs.width * pairs.height, i ? static_cast<int>(ends[i-1]) : 0};
         enumerate<Precise>(pairs, i, means[i], radii[i], conics, writer);
     } else {
         CountSpans counter;

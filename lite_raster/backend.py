@@ -23,7 +23,7 @@ class Args(ct.Structure):
         ("height", ct.c_int),
         ("count", ct.c_int),
         ("max_transmittance", P),
-        ("blend_weight", P),
+        ("blend_weight", P), ("cameras", ct.c_int),
     ]
 
 
@@ -40,7 +40,7 @@ class ProjectionStep(ct.Structure):
 
 class TilePairs(ct.Structure):
     _fields_ = [(name, P) for name in ("opacity", "counts", "keys", "ids")] + [
-        (name, ct.c_int) for name in ("tile_size", "width", "height")]
+        (name, ct.c_int) for name in ("tile_size", "width", "height", "points_per_camera")]
 
 
 class ProjectionArgs(ct.Structure):
@@ -48,7 +48,7 @@ class ProjectionArgs(ct.Structure):
         ("inputs", P * 6), ("outputs", P * 10), ("upstream", P * 10),
         ("grads", P * 4), ("stats", P * 4),
         ("n", ct.c_int), ("width", ct.c_int), ("height", ct.c_int),
-        ("eps", ct.c_float), ("radius_clip", ct.c_float),
+        ("eps", ct.c_float), ("radius_clip", ct.c_float), ("cameras", ct.c_int),
     ]
 
 
@@ -68,27 +68,27 @@ def library(source, cc, channels=0, flags=0):
     elif source == "joint_loss":
         lib.joint_loss.argtypes = [ct.POINTER(P), ct.c_int, ct.c_int, ct.c_int, ct.c_float, ct.c_float, ct.c_bool, P]
     elif source == "rgb_removal":
-        lib.rgb_removal.argtypes = [P] * 9 + [ct.c_int] * 4 + [P]
+        lib.rgb_removal.argtypes = [P] * 9 + [ct.c_int] * 6 + [P]
     elif source == "tile_loss":
         lib.tile_loss.argtypes = [ct.POINTER(P), ct.c_int, ct.c_int, ct.c_int, ct.c_int, ct.c_int,
                                   ct.c_float, ct.c_float, ct.c_bool, P]
     elif source == "depth_normal":
-        lib.launch_depth_normal.argtypes = [P, P, P, ct.c_int, ct.c_int, P, P]
+        lib.launch_depth_normal.argtypes = [P, P, P, ct.c_int, ct.c_int, P, ct.c_int, P]
     elif source == "cluster_adam":
         lib.cluster_adam.argtypes = [P] * 5 + [ct.c_int64, ct.c_int64, ct.c_int, ct.c_bool] + [ct.c_float] * 4 + [P]
     elif source in ("cluster_cull", "cluster_bounds"):
-        lib.cluster_cull.argtypes = [P] * 5 + [ct.c_int] * 4 + [ct.c_float, P, P]
+        lib.cluster_cull.argtypes = [P] * 5 + [ct.c_int] * 5 + [ct.c_float, P, P]
         if source == "cluster_bounds":
             lib.refresh_bounds.argtypes = [P, P, ct.c_int, P, ct.c_int, P, P, P]
             lib.select_blocks.argtypes = [P, ct.c_int, ct.c_int, P, P, P]
             lib.expand_rows.argtypes = [P, ct.c_int, P, P]
     elif source == "cluster_preprocess":
         lib.geometry.argtypes = [ct.POINTER(P), ct.c_int, ct.c_bool, P]
-        lib.colors.argtypes = [ct.POINTER(P), ct.c_int, ct.c_int, ct.c_int, P]
-        lib.colors_adam.argtypes = [ct.POINTER(P), ct.POINTER(AdamGroup), ct.c_int, ct.c_int, ct.c_int, P]
-        lib.stats.argtypes = [ct.POINTER(P), ct.c_int, P]
+        lib.colors.argtypes = [ct.POINTER(P), ct.c_int, ct.c_int, ct.c_int, ct.c_int, P]
+        lib.colors_adam.argtypes = [ct.POINTER(P), ct.POINTER(AdamGroup), ct.c_int, ct.c_int, ct.c_int, ct.c_int, P]
+        lib.stats.argtypes = [ct.POINTER(P), ct.c_int, ct.c_int, P]
     else:
-        lib.sh_color.argtypes = [ct.POINTER(P), ct.c_int, ct.c_int, ct.c_int, ct.c_bool, P, ct.c_bool]
+        lib.sh_color.argtypes = [ct.POINTER(P), ct.c_int, ct.c_int, ct.c_int, ct.c_bool, P, ct.c_bool, ct.c_int]
     return lib
 
 
