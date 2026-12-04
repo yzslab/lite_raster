@@ -9,7 +9,6 @@ import shutil
 import subprocess
 import tempfile
 import time
-from importlib.util import find_spec
 from pathlib import Path
 
 
@@ -46,19 +45,16 @@ def _compiler():
 
 def _glm_include():
     explicit = os.environ.get("LITE_RASTER_GLM_INCLUDE")
+    root = Path(explicit) if explicit else HERE / "third_party" / "glm"
+    if (root / "glm/gtc/type_ptr.hpp").is_file() and (root / "glm/detail/setup.hpp").is_file():
+        return root
     if explicit:
-        candidates = [Path(explicit)]
-    else:
-        gsplat = find_spec("gsplat")
-        candidates = []
-        if gsplat and gsplat.origin:
-            candidates.append(Path(gsplat.origin).parent / "cuda/csrc/third_party/glm")
-        candidates.extend((Path(__file__).resolve().parents[2] / "gsplat/gsplat/cuda/csrc/third_party/glm",
-                           Path("/usr/local/include"), Path("/usr/include")))
-    for root in candidates:
-        if (root / "glm/gtc/type_ptr.hpp").is_file():
-            return root
-    raise RuntimeError("Install GLM headers or point LITE_RASTER_GLM_INCLUDE at the directory containing glm/.")
+        raise RuntimeError(f"LITE_RASTER_GLM_INCLUDE={explicit!r} must point to the directory containing glm/.")
+    raise RuntimeError(
+        f"GLM headers are missing from {root}. Initialize the GLM submodule with "
+        "'git submodule update --init -- lite_raster/csrc/third_party/glm' from the LiteRaster checkout, "
+        "or set LITE_RASTER_GLM_INCLUDE to the directory containing glm/."
+    )
 
 
 @functools.lru_cache(None)

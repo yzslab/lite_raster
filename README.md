@@ -7,12 +7,13 @@ PyTorch operators for projecting, binning and alpha-blending FP32 Gaussians in o
 From the gaussian-splatting-pl checkout, in the CUDA-enabled PyTorch environment:
 
 ```sh
+git -C submodules/lite_raster submodule update --init
 python -m pip install ./submodules/lite_raster
 ```
 
-The wheel contains the CUDA sources. Installation only packages these files. On first use, the worker compiles the requested operator for the calling GPU's compute capability. Raster kernels specialize on the exact channel count and output flags. For example, an RGB-only run builds its RGB variants, and the first request for a RaDe depth map builds the additional variant it needs. Later processes reuse the compiled libraries.
+The wheel contains the CUDA sources and the GLM headers used by fused projection. On first use, the worker compiles the requested operator for the calling GPU's compute capability. Raster kernels specialize on the exact channel count and output flags. For example, an RGB-only run builds its RGB variants, and the first request for a RaDe depth map builds the additional variant it needs. Later processes reuse the compiled libraries.
 
-Workers need NVCC, a compatible host compiler and, for fused projection, GLM headers. Set `CUDA_HOME` or `LITE_RASTER_NVCC` to select the toolkit and `LITE_RASTER_CXX` to select the host compiler. GLM is discovered from gsplat or the system include directories. You can also set `LITE_RASTER_GLM_INCLUDE` to the directory containing `glm/`.
+Workers need NVCC and a compatible host compiler. Set `CUDA_HOME` or `LITE_RASTER_NVCC` to select the toolkit and `LITE_RASTER_CXX` to select the host compiler. Fused projection uses the GLM submodule at `lite_raster/csrc/third_party/glm` by default. To use another GLM installation, set `LITE_RASTER_GLM_INCLUDE` to the directory containing `glm/`.
 
 By default libraries are cached under `$XDG_CACHE_HOME/lite_raster` or `~/.cache/lite_raster`. For CLI processes and Slurm jobs on different nodes to share builds, point `LITE_RASTER_CACHE_DIR` at the same writable directory or use a shared home. The cache key includes the kernel, included project headers, GPU architecture, compiler versions and build options.
 
