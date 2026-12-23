@@ -4,7 +4,7 @@ import ctypes as ct
 import functools
 
 import torch
-from ._toolchain import HERE, RASTER_LIBRARIES, _compiler, compiled_path
+from ._toolchain import HERE, RASTER_LIBRARIES, BUCKET_LIBRARIES, _compiler, compiled_path
 
 P = ct.c_void_p
 
@@ -29,13 +29,19 @@ class Args(ct.Structure):
 
 class AdamGroup(ct.Structure):
     _fields_ = [(name, P) for name in ("param", "first", "second")] + [
-        (name, ct.c_float) for name in ("lr", "beta1", "beta2", "eps")]
+        (name, ct.c_float) for name in ("lr", "beta1", "beta2", "eps")] + [
+        ("moment_format", ct.c_int), ("parameter_bf16", ct.c_bool), ("seed", ct.c_uint32)]
+
+
+class BucketArgs(ct.Structure):
+    _fields_ = [("raster", Args), ("states", P), ("tasks", P), ("packed", P),
+                ("rows", ct.c_int), ("order", P), ("state_exponents", P), ("counter", P), ("wide_suffix", P)]
 
 
 class ProjectionStep(ct.Structure):
     _fields_ = [("groups", AdamGroup * 4)] + [
         (name, P) for name in ("ids", "alpha", "length", "opacity", "d_opacity", "d_scale")
-    ] + [("geometry_grad", ct.c_bool)]
+    ] + [("geometry_grad", ct.c_bool), ("raw", P * 4), ("recompute", ct.c_bool), ("selective", ct.c_bool)]
 
 
 class TilePairs(ct.Structure):
@@ -49,15 +55,18 @@ class ProjectionArgs(ct.Structure):
         ("grads", P * 4), ("stats", P * 4),
         ("n", ct.c_int), ("width", ct.c_int), ("height", ct.c_int),
         ("eps", ct.c_float), ("radius_clip", ct.c_float), ("cameras", ct.c_int),
-        ("sort_direction", P), ("sort_keys", P),
+        ("sort_direction", P), ("sort_keys", P), ("tile_counts", P), ("tile_size", ct.c_int),
     ]
 
 
 @functools.lru_cache(None)
-def library(source, cc, channels=0, flags=0):
-    lib = ct.CDLL(str(compiled_path(source, cc, channels, flags)))
+def library(source, cc, channels=0, flags=0, variant=()):
+    lib = ct.CDLL(str(compiled_path(source, cc, channels, flags, variant) if variant else
+                      compiled_path(source, cc, channels, flags)))
     if source in RASTER_LIBRARIES:
         lib.launch.argtypes = [ct.POINTER(Args), P, ct.c_bool]
+    elif source in BUCKET_LIBRARIES:
+        lib.bucket_launch.argtypes = [ct.POINTER(BucketArgs), P, ct.c_bool]
     elif source == "fused_projection":
         lib.projection.argtypes = [ct.POINTER(ProjectionArgs), ct.c_int, P, ct.c_bool]
         lib.projection_adam.argtypes = [*lib.projection.argtypes, ct.POINTER(ProjectionStep)]
@@ -77,18 +86,26 @@ def library(source, cc, channels=0, flags=0):
         lib.launch_depth_normal.argtypes = [P, P, P, ct.c_int, ct.c_int, P, ct.c_int, P]
     elif source == "cluster_adam":
         lib.cluster_adam.argtypes = [P] * 5 + [ct.c_int64, ct.c_int64, ct.c_int, ct.c_bool] + [ct.c_float] * 4 + [P]
+        lib.cluster_adam_ex.argtypes = [ct.POINTER(AdamGroup), P, P, ct.c_int64, ct.c_int64, ct.c_int, ct.c_bool, ct.c_int, P]
     elif source == "mcmc_perturb":
         lib.mcmc_perturb.argtypes = [P] * 5 + [ct.c_int64, ct.c_float, ct.c_float, P]
-    elif source in ("cluster_cull", "cluster_bounds"):
+    elif source in ("cluster_cull", "cluster_bounds", "cluster_bounds_cached"):
         lib.cluster_cull.argtypes = [P] * 5 + [ct.c_int] * 5 + [ct.c_float, P, P]
-        if source == "cluster_bounds":
+        if source in ("cluster_bounds", "cluster_bounds_cached"):
             lib.refresh_bounds.argtypes = [P, P, ct.c_int, P, ct.c_int, P, P, P]
             lib.select_blocks.argtypes = [P, ct.c_int, ct.c_int, P, P, P]
             lib.expand_rows.argtypes = [P, ct.c_int, P, P]
+        if source == "cluster_bounds_cached":
+            lib.cached_refresh.argtypes = lib.refresh_bounds.argtypes
+            lib.cached_cull.argtypes = [P] * 4 + [ct.c_int] * 4 + [ct.c_float, P, P, P]
+            lib.cached_select.argtypes = [P, ct.c_int, ct.c_int, P, P, P, P]
     elif source == "cluster_preprocess":
         lib.geometry.argtypes = [ct.POINTER(P), ct.c_int, ct.c_bool, P]
         lib.colors.argtypes = [ct.POINTER(P), ct.c_int, ct.c_int, ct.c_int, ct.c_int, P]
+        lib.colors_bf16.argtypes = lib.colors.argtypes
+        lib.colors_pack.argtypes = [*lib.colors.argtypes, ct.c_bool]
         lib.colors_adam.argtypes = [ct.POINTER(P), ct.POINTER(AdamGroup), ct.c_int, ct.c_int, ct.c_int, ct.c_int, P]
+        lib.colors_adam_ex.argtypes = [*lib.colors_adam.argtypes, ct.c_bool, ct.c_bool]
         lib.stats.argtypes = [ct.POINTER(P), ct.c_int, ct.c_int, P]
     else:
         lib.sh_color.argtypes = [ct.POINTER(P), ct.c_int, ct.c_int, ct.c_int, ct.c_bool, P, ct.c_bool, ct.c_int]

@@ -63,14 +63,25 @@ def compact_geometry(ids, means, log_scales, quats, logits):
 
 class _IndexedSH(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, ids, dirs, visible, dc, rest, degree, adam):
+    def forward(ctx, ids, dirs, visible, dc, rest, degree, adam, pack):
         colors = torch.empty_like(dirs)
         gate = ids.new_empty(dirs.shape[:-1], dtype=torch.uint8)
         buffers = (dirs, dc.contiguous(), rest.contiguous(), visible, colors, gate, ids)
-        _launch("colors", dirs, buffers, len(ids), degree, 1 + rest.shape[1], len(dirs) if dirs.ndim == 3 else 1)
+        cameras = len(dirs) if dirs.ndim == 3 else 1
+        if pack is None:
+            _launch("colors_bf16" if rest.dtype == torch.bfloat16 else "colors", dirs, buffers,
+                    len(ids), degree, 1 + rest.shape[1], cameras)
+        else:
+            with torch.cuda.device(dirs.device):
+                kernel = library("cluster_preprocess", gpu_cc(dirs.device)).colors_pack
+                args = (P * 12)(*map(pointer, (*buffers, *pack)))
+                check_launch(kernel(args,len(ids),degree,1+rest.shape[1],cameras,
+                                    torch.cuda.current_stream().cuda_stream,rest.dtype == torch.bfloat16))
+            torch.autograd.graph.increment_version((visible,pack[3]))
         ctx.adam = adam
         ctx.save_for_backward(ids, dirs, gate, *((dc, rest) if adam is not None else ()))
         ctx.dc_shape, ctx.rest_shape, ctx.degree = dc.shape, rest.shape, degree
+        ctx.rest_dtype = rest.dtype
         return colors
 
     @staticmethod
@@ -78,23 +89,33 @@ class _IndexedSH(torch.autograd.Function):
         ids, dirs, gate, *params = ctx.saved_tensors
         if ctx.adam is not None:
             ctx.adam._queue_colors(ids, dirs, gate, params, d_colors, ctx.degree)
-            return (None,) * 7
+            return (None,) * 8
         dc = dirs.new_empty((len(ids), *ctx.dc_shape[1:]))
         rest = dirs.new_empty((len(ids), *ctx.rest_shape[1:]))
         launch_sh(dirs, dc, rest, None, d_colors.contiguous(), gate, ctx.degree, rest.shape[1] + 1, False, True)
-        return None, None, None, _row_gradient(ids, dc, ctx.dc_shape), _row_gradient(ids, rest, ctx.rest_shape), None, None
+        return None, None, None, _row_gradient(ids, dc, ctx.dc_shape), _row_gradient(ids, rest.to(ctx.rest_dtype), ctx.rest_shape), None, None, None
 
 
-def indexed_sh_color(ids, dirs, visible, dc, rest, degree, *, adam=None):
+def indexed_sh_color(ids, dirs, visible, dc, rest, degree, *, adam=None, bucket_pack=None):
     """Evaluate active SH bands directly from the original coefficient tables."""
     _check_rows(ids, dirs)
     check_batch(len(dirs) if dirs.ndim == 3 else 1, len(ids))
     if (dirs.ndim not in (2, 3) or dirs.shape[-2:] != (len(ids), 3)
             or visible.shape != dirs.shape[:-1] or visible.dtype != torch.bool or visible.device != dirs.device or dc.shape != (len(rest), 1, 3) or rest.ndim != 3
             or rest.shape[2] != 3 or degree not in range(5) or (degree + 1) ** 2 > 1 + rest.shape[1]
-            or any(t.device != dirs.device or t.dtype != torch.float32 for t in (dc, rest, dirs))):
+            or any(t.device != dirs.device or t.dtype != torch.float32 for t in (dc, dirs))
+            or rest.device != dirs.device or rest.dtype not in (torch.float32, torch.bfloat16)):
         raise ValueError("Invalid indexed SH inputs")
-    return _IndexedSH.apply(ids, dirs.detach().contiguous(), visible.contiguous(), dc, rest, degree, adam)
+    if adam is None or not adam.sh_direction_grad:
+        dirs = dirs.detach()
+    if bucket_pack is not None:
+        xy, conic, opacity, packed, radii = bucket_pack
+        shapes = ((*dirs.shape[:-1],2), dirs.shape, dirs.shape[:-1], (dirs.numel()//3,12), dirs.shape[:-1])
+        dtypes = (torch.float32,)*4+(torch.int32,)
+        if any(t.shape != shape or t.device != dirs.device or t.dtype != dtype or not t.is_contiguous()
+               for t,shape,dtype in zip(bucket_pack,shapes,dtypes)) or not visible.is_contiguous():
+            raise ValueError("Invalid RGB bucket packing buffers")
+    return _IndexedSH.apply(ids, dirs.contiguous(), visible.contiguous(), dc, rest, degree, adam, bucket_pack)
 
 
 @torch.no_grad()

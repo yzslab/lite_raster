@@ -9,7 +9,7 @@ from .backend import P, ProjectionArgs, check_launch, gpu_cc, library, pointer
 from .intersections import _check_sort_keys
 
 
-def _run(inputs, outputs, upstream, grads, stats, spec, backward, step=None, *, sort=(None, None)):
+def _run(inputs, outputs, upstream, grads, stats, spec, backward, step=None, *, sort=(None, None), opacity_aware_radius=False):
     w, h, eps, radius_clip, mode = spec
     means = inputs[0]
     if not len(means):
@@ -21,7 +21,8 @@ def _run(inputs, outputs, upstream, grads, stats, spec, backward, step=None, *, 
         *map(pointer, sort),
     )
     with torch.cuda.device(means.device):
-        lib = library("fused_projection", gpu_cc(means.device))
+        lib = library("fused_projection", gpu_cc(means.device),
+                      variant=("opacity_aware",) if opacity_aware_radius else ())
         stream = torch.cuda.current_stream().cuda_stream
         if step is None:
             check_launch(lib.projection(ct.byref(args), mode, stream, backward))
@@ -73,17 +74,19 @@ def _position_stats(means, state, b=1):
 
 class _Projection(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, means, scales, quats, view, K, center, spec, compensate, isect, sort):
+    def forward(ctx, means, scales, quats, view, K, center, spec, compensate, isect, sort, opacity_aware_radius=False):
         ctx.set_materialize_grads(False)
         ctx.spec = spec
         inputs = means, scales, quats, view, K, center
         outputs = _outputs(means, spec[-1], compensate, len(view))
         radii, xy, _, conic, _, _, _, comp = outputs[:8]
         if isect is None:
-            _run(inputs, outputs, (), (), (), spec, False, sort=sort)
+            _run(inputs, outputs, (), (), (), spec, False, sort=sort, opacity_aware_radius=opacity_aware_radius)
             intersections = ()
         else:
-            intersections = project_encode(inputs, outputs, spec, *isect, sort=sort)
+            kind, tile, opacity, isect_sort = isect
+            intersections = project_encode(inputs, outputs, spec, kind, tile, opacity, sort=sort, isect_sort=isect_sort,
+                                           opacity_aware_radius=opacity_aware_radius)
         ctx.save_for_backward(*inputs, radii, conic, comp)
         ctx.position_moment_state = {}
         xy.position_moment_state = ctx.position_moment_state
@@ -105,7 +108,7 @@ class _Projection(torch.autograd.Function):
 
 def project(pre, means, scales, quats, eps=0.3, radius_clip=0., compensate=False, planes=False, normals=False,
             legacy=False, *, isect_opacities=None, tile_size=16, chained_isect=None,
-            sort_direction=None, sort_keys=None):
+            sort_direction=None, sort_keys=None, isect_sort="pairs", opacity_aware_radius=False):
     """Optionally return tile lists. chained_isect='bbox' or 'precise' runs separate kernels
     in one C++ call. Precise encoding takes activated, pre-AA isect_opacities.
     Passing only isect_opacities selects chained precise encoding.
@@ -116,14 +119,15 @@ def project(pre, means, scales, quats, eps=0.3, radius_clip=0., compensate=False
     full, planes_out, normals_out, *tail = project_batch(
         pre, means, scales, quats, eps, radius_clip, compensate, planes, normals, legacy,
         isect_opacities=isect_opacities, tile_size=tile_size, chained_isect=chained_isect,
-        sort_direction=sort_direction, sort_keys=sort_keys)
-    return (full, planes_out[0] if planes_out is not None else None,
-            normals_out[0] if normals_out is not None else None, *tail)
+        sort_direction=sort_direction, sort_keys=sort_keys, isect_sort=isect_sort,
+        opacity_aware_radius=opacity_aware_radius)
+    return (full, planes_out.squeeze(0) if planes_out is not None else None,
+            normals_out.squeeze(0) if normals_out is not None else None, *tail)
 
 
 def project_batch(pre, means, scales, quats, eps=0.3, radius_clip=0., compensate=False, planes=False,
                   normals=False, legacy=False, *, isect_opacities=None, tile_size=16, chained_isect=None,
-                  sort_direction=None, sort_keys=None):
+                  sort_direction=None, sort_keys=None, isect_sort="pairs", opacity_aware_radius=False):
     """Project shared [N,3] means into B equal-sized views.
 
     With FP32 sort_direction [B,2], write sortable depth keys into the supplied
@@ -149,10 +153,10 @@ def project_batch(pre, means, scales, quats, eps=0.3, radius_clip=0., compensate
     mode = int(planes) | (int(normals) << 1) | (int(legacy) << 2)
     if chained_isect is None and isect_opacities is not None:
         chained_isect = "precise"
-    isect = (chained_isect, tile_size, isect_opacities) if chained_isect is not None else None
+    isect = (chained_isect, tile_size, isect_opacities, isect_sort) if chained_isect is not None else None
     sort = _sort_buffers(sort_direction, sort_keys, means, b, n)
     result = _Projection.apply(*(t.contiguous() for t in inputs), (w, h, eps, radius_clip, mode),
-                               compensate, isect, sort)
+                               compensate, isect, sort, opacity_aware_radius)
     if isect is not None:
         return result[:8], result[8], result[9], result[10:]
     return result[:8], result[8], result[9]

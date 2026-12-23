@@ -15,6 +15,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent / "csrc"
 RASTER_LIBRARIES = ("raster", "warp_backward", "chunk_backward")
+BUCKET_LIBRARIES = ("bucket_maps", "bucket_rgb")
 CHUNK_MAX_TRANSMITTANCE = 1 << 11
 CHUNK_BLEND_WEIGHT = 1 << 12
 _LOCK_WAIT_SECONDS = 60
@@ -22,15 +23,18 @@ _LOCK_WAIT_SECONDS = 60
 _INCLUDES = {
     "raster": ("raster_args.cuh",),
     "warp_backward": ("raster_args.cuh",),
-    "chunk_backward": ("raster_args.cuh", "chunk_maps.cuh"),
-    "fused_projection": ("pinhole.cuh", "rade_geometry.cuh", "adam.cuh", "projection_api.h"),
-    "intersections": ("tile_intersections.cuh", "projection_api.h"),
+    "chunk_backward": ("raster_args.cuh", "chunk_maps.cuh", "raster_replay.cuh"),
+    "bucket_maps": ("raster_args.cuh", "chunk_maps.cuh", "raster_replay.cuh", "bucket_api.cuh", "bucket_order.cuh"),
+    "bucket_rgb": ("raster_args.cuh", "bucket_api.cuh", "bucket_order.cuh", "bucket_packed.cuh"),
+    "fused_projection": ("pinhole.cuh", "rade_geometry.cuh", "adam.cuh", "rounding.cuh", "projection_api.h", "tile_intersections.cuh"),
+    "intersections": ("tile_intersections.cuh", "projection_api.h", "packed_sort.cuh", "two_stage_sort.cuh"),
     "tile_loss": ("rgb_error.cuh",),
     "joint_loss": ("rgb_error.cuh",),
     "rgb_removal": (),
-    "cluster_preprocess": ("sh_color.cu", "adam.cuh", "projection_api.h"),
+    "cluster_preprocess": ("sh_color.cu", "sh_direction.cuh", "adam.cuh", "rounding.cuh", "projection_api.h", "bucket_packed.cuh"),
     "cluster_bounds": ("cluster_cull.cu",),
-    "cluster_cull": (), "cluster_adam": ("adam.cuh", "projection_api.h"), "sh_color": (), "depth_normal": (),
+    "cluster_bounds_cached": ("cluster_bounds.cu", "cluster_cull.cu"),
+    "cluster_cull": (), "cluster_adam": ("adam.cuh", "rounding.cuh", "projection_api.h"), "sh_color": (), "depth_normal": (),
     "mcmc_perturb": (),
 }
 
@@ -128,13 +132,20 @@ def _publish(target, command):
                 os.replace(output, target)
 
 
-def compiled_path(source, cc, channels=0, flags=0):
+def compiled_path(source, cc, channels=0, flags=0, variant=()):
     if source not in _INCLUDES:
         raise ValueError(f"Unknown lite_raster operation: {source}")
     if source in RASTER_LIBRARIES:
         max_flags = 2 * CHUNK_BLEND_WEIGHT if source == "chunk_backward" else CHUNK_MAX_TRANSMITTANCE
         if not 0 <= channels <= 513 or not 0 <= flags < max_flags:
             raise ValueError(f"Unsupported raster specialization: channels={channels}, flags={flags}")
+    elif source in BUCKET_LIBRARIES:
+        if not 0 <= channels <= 513 or not 0 <= flags < (1 << 15):
+            raise ValueError(f"Unsupported bucket specialization: channels={channels}, flags={flags}")
+    elif source == "cluster_bounds_cached":
+        if flags not in (32,64,128):
+            raise ValueError("Unsupported cached cluster width")
+        channels = 0
     elif source in ("joint_loss", "tile_loss"):
         if flags not in (0, 1, 2):
             raise ValueError(f"Unknown lite_raster loss mode: {flags}")
@@ -145,6 +156,21 @@ def compiled_path(source, cc, channels=0, flags=0):
     options = ["-std=c++17", "-O3", "--shared", "-Xcompiler", "-fPIC", "--cudart", "shared",
                "-Xlinker", "-rpath", "-Xlinker", str(Path(nvcc).parents[1] / "lib64"),
                f"-arch=sm_{cc}", f"-DCHANNELS={channels}", f"-DFLAGS={flags}"]
+    if source in BUCKET_LIBRARIES:
+        size, half, compressed, *alpha = variant
+        if alpha and (len(alpha) != 1 or alpha[0] not in (.99, .999)):
+            raise ValueError("Unsupported bucket alpha cap")
+        options += [f"-DBUCKET_SIZE={size}", f"-DHALF_MODE={5 if half else 0}",
+                    f"-DHALF_CACHE={2 if compressed else 0}", "-DLOG_GRAD=1",
+                    "-DFAST_RCP=1", "-DREGION_MASK=1"]
+        if alpha and alpha[0] != .999:
+            options.append(f"-DLITE_RASTER_ALPHA_CAP={alpha[0]}f")
+    elif variant:
+        if source not in ("fused_projection", "cluster_cull", "cluster_bounds", "cluster_bounds_cached") or variant != ("opacity_aware",):
+            raise ValueError(f"Unsupported specialization for {source}: {variant}")
+        options.append("-DOPACITY_AWARE_RADIUS=1")
+    if source == "cluster_bounds_cached":
+        options += [f"-DCLUSTER_THREADS={flags}", f"-DCACHE_CLUSTER_WIDTH={flags}"]
     compiler = os.environ.get("LITE_RASTER_CXX") or os.environ.get("CXX") or os.environ.get("NVCC_CCBIN")
     if compiler:
         options += ["-ccbin", compiler]

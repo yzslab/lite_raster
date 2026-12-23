@@ -1,3 +1,6 @@
+#ifndef LITE_RASTER_ALPHA_CAP
+#define LITE_RASTER_ALPHA_CAP .999f
+#endif
 // Pixel adjoints and per-splat gradient accumulation for the chunk scheduler.
 #pragma once
 
@@ -101,7 +104,7 @@ template <int D, int F, bool Abs, bool Moments, bool MaxT, bool Weight> struct M
         if (sigma < 0.f)
             return;
         const float fall = __expf(-sigma), raw = s.opacity * fall;
-        const float alpha = fminf(.999f, raw), ha = fminf(.999f, fall);
+        const float alpha = fminf(LITE_RASTER_ALPHA_CAP, raw), ha = fminf(.999f, fall);
         const bool valid = (!hard || idx <= p.last[k]) && alpha >= 1.f / 255.f;
         const bool hard_valid = hard && idx <= p.hard_last[k] && ha >= 1.f / 255.f;
         if (!valid && !hard_valid)
@@ -160,7 +163,7 @@ template <int D, int F, bool Abs, bool Moments, bool MaxT, bool Weight> struct M
                     dz += p.median[k];
             const float da = p.trans[k] * dot - p.suffix[k] * ra;
             p.suffix[k] += w * dot;
-            if (raw <= .999f) {
+            if (raw <= LITE_RASTER_ALPHA_CAP) {
                 const float dop = fall * da;
                 opacity += dop;
                 ds = -s.opacity * dop;

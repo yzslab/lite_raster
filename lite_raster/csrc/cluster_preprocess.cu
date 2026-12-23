@@ -1,8 +1,59 @@
 // Fused row gathering, vanilla activations, indexed SH and per-view density statistics.
 #include "sh_color.cu"
+#include "adam.cuh"
+#include "bucket_packed.cuh"
 #include <cmath>
 
 namespace {
+template<int Width,int Pitch,bool BF16>
+__device__ void load_active_coefficients(float *tile,const float *rest,int row,int start,int n,int capacity,unsigned mask) {
+    if constexpr (Width==0) return;
+    if (!mask) return;
+    const int lane=threadIdx.x&31, stride=(capacity-1)*3;
+    const int base=__shfl_sync(0xffffffff,row,0);
+    const bool consecutive=__all_sync(0xffffffff,start+lane<n && row==base+lane);
+    if constexpr (!BF16) {
+        if (consecutive && stride==Width) {
+            transfer<Width,Pitch,false>(tile,const_cast<float *>(rest)+int64_t(base)*stride,32,mask);
+        } else for (int j=lane;j<32*Width;j+=32) {
+            const int r=j/Width,c=j%Width;
+            const int source=__shfl_sync(0xffffffff,row,r);
+            if (mask&(1u<<r)) tile[r*Pitch+c]=rest[int64_t(source)*stride+c];
+        }
+    } else {
+        // The first/last coefficient of odd rows can be unaligned. Interior
+        // pairs are loaded together even when selected model IDs are sparse.
+        constexpr int groups=(Width+2)/2;
+        const auto *values=reinterpret_cast<const __nv_bfloat16*>(rest);
+        if (consecutive && stride==Width && Pitch==Width && !(int64_t(base)*stride&1)) {
+            const int64_t offset=int64_t(base)*stride;
+            #pragma unroll 4
+            for (int j=lane;j<16*Width;j+=32) {
+                const int k=2*j;
+                if (!(mask&((1u<<(k/Width))|(1u<<((k+1)/Width))))) continue;
+                const auto pair=*reinterpret_cast<const __nv_bfloat162*>(values+offset+k);
+                tile[k]=__bfloat162float(pair.x);
+                tile[k+1]=__bfloat162float(pair.y);
+            }
+        } else for (int j=lane;j<32*groups;j+=32) {
+            const int r=j/groups,g=j%groups;
+            const int source=__shfl_sync(0xffffffff,row,r);
+            if (!(mask&(1u<<r))) continue;
+            const int64_t offset=int64_t(source)*stride;
+            const int c=2*g-(offset&1);
+            if (c>=0 && c+1<Width) {
+                const auto pair=*reinterpret_cast<const __nv_bfloat162*>(values+offset+c);
+                tile[r*Pitch+c]=__bfloat162float(pair.x);
+                tile[r*Pitch+c+1]=__bfloat162float(pair.y);
+            } else if (c<Width) {
+                const int k=max(0,c);
+                tile[r*Pitch+k]=__bfloat162float(values[offset+k]);
+            }
+        }
+    }
+    __syncwarp();
+}
+
 __global__ void geometry_fwd(const int64_t *ids, int n, const float3 *position, const float3 *scale,
                              const float4 *rot, const float *opacity, float3 *out_pos, float3 *out_scale,
                              float4 *out_rot, float *out_op, float *denom) {
@@ -46,29 +97,42 @@ __global__ void geometry_bwd(int n, const float3 *scale, const float4 *rot, cons
 }
 
 // Load only the active bands of projected rows; no full compact SH copy.
-template <int Degree> __global__ void indexed_sh(Buffers a, const int64_t *ids, int n, int capacity) {
+struct Packing {
+    const float2 *xy;
+    const float3 *conic;
+    const float *opacity;
+    PackedSplat *out;
+    const int *radii;
+};
+
+template <int Degree, bool BF16 = false, bool Pack = false>
+__global__ void indexed_sh(Buffers a, const int64_t *ids, int n, int capacity, Packing packing) {
     constexpr int width = ((Degree + 1) * (Degree + 1) - 1) * 3;
     constexpr int pitch = width | 1;
-    __shared__ float storage[4][32 * pitch];
+    __shared__ __align__(16) float storage[4][32 * pitch];
     int i = blockIdx.x * blockDim.x + threadIdx.x, lane = threadIdx.x % 32;
     int first = i - lane;
     if (first >= n)
         return;
     int row = i < n ? ids[i] : 0;
-    bool vis = i < n && a.visible[blockIdx.y * n + i];
+    const int projected=blockIdx.y*n+i;
+    bool vis = false;
+    if (i<n) {
+        if constexpr (Pack) {
+            vis=packing.radii[projected]>0;
+            const_cast<bool*>(a.visible)[projected]=vis;
+        } else vis=a.visible[projected];
+    }
     unsigned mask = __ballot_sync(0xffffffff, vis);
     float *tile = storage[threadIdx.x / 32];
-    if constexpr (width) {
-        for (int j = lane; j < 32 * width; j += 32) {
-            int r = j / width, c = j % width;
-            int source = __shfl_sync(0xffffffff, row, r);
-            if (mask & (1u << r))
-                tile[r * pitch + c] = a.rest[int64_t(source) * (capacity - 1) * 3 + c];
+    if constexpr (width) load_active_coefficients<width,pitch,BF16>(tile,a.rest,row,first,n,capacity,mask);
+    if (i < n) {
+        const int j=blockIdx.y*n+i;
+        evaluate<Degree, false>(a, j, capacity, a.dc + int64_t(row) * 3, tile + lane * pitch);
+        if constexpr (Pack) {
+            if (vis) packing.out[j]=make_packed_splat(packing.xy,packing.conic,reinterpret_cast<const float3*>(a.rgb),packing.opacity,j);
         }
-        __syncwarp();
     }
-    if (i < n)
-        evaluate<Degree, false>(a, blockIdx.y * n + i, capacity, a.dc + int64_t(row) * 3, tile + lane * pitch);
 }
 
 __global__ void update_stats(const int64_t *ids, int n, const int *tiles, const int *radii, const float2 *grad,
@@ -100,14 +164,18 @@ extern "C" int geometry(void **p, int n, bool back, cudaStream_t st) {
             (float *)p[6], (float3 *)p[7], (float4 *)p[8], (float *)p[9]);
     return cudaGetLastError();
 }
-extern "C" int colors(void **p, int n, int degree, int capacity, int cameras, cudaStream_t st) {
+template<bool BF16, bool Pack = false> int launch_colors(void **p, int n, int degree, int capacity, int cameras, cudaStream_t st) {
     if (!n)
         return 0;
     Buffers a{(const float3 *)p[0], (float *)p[1], (float *)p[2],
               (const bool *)p[3],   (float *)p[4], (uint8_t *)p[5]};
+    Packing packing{};
+    if constexpr (Pack) packing={static_cast<const float2*>(p[7]),static_cast<const float3*>(p[8]),
+                                  static_cast<const float*>(p[9]),static_cast<PackedSplat*>(p[10]),
+                                  static_cast<const int*>(p[11])};
 #define SH(D)                                                                                                  \
     case D:                                                                                                    \
-        indexed_sh<D><<<dim3((n + 127) / 128, cameras), 128, 0, st>>>(a, (int64_t *)p[6], n, capacity);                       \
+        indexed_sh<D,BF16,Pack><<<dim3((n + 127) / 128, cameras), 128, 0, st>>>(a, (int64_t *)p[6], n, capacity, packing);                       \
         break
     switch (degree) {
         SH(0);
@@ -120,6 +188,16 @@ extern "C" int colors(void **p, int n, int degree, int capacity, int cameras, cu
     }
     return cudaGetLastError();
 }
+extern "C" int colors(void **p, int n, int degree, int capacity, int cameras, cudaStream_t st) {
+    return launch_colors<false>(p,n,degree,capacity,cameras,st);
+}
+extern "C" int colors_bf16(void **p, int n, int degree, int capacity, int cameras, cudaStream_t st) {
+    return launch_colors<true>(p,n,degree,capacity,cameras,st);
+}
+extern "C" int colors_pack(void **p,int n,int degree,int capacity,int cameras,cudaStream_t st,bool bf16) {
+    if (bf16) return launch_colors<true,true>(p,n,degree,capacity,cameras,st);
+    return launch_colors<false,true>(p,n,degree,capacity,cameras,st);
+}
 extern "C" int stats(void **p, int n, int cameras, cudaStream_t st) {
     if (n)
         update_stats<<<(n + 127) / 128, 128, 0, st>>>((int64_t *)p[0], n, (int *)p[1], (int *)p[2],
@@ -128,49 +206,225 @@ extern "C" int stats(void **p, int n, int cameras, cudaStream_t st) {
     return cudaGetLastError();
 }
 
-#include "adam.cuh"
-
 namespace {
+#include "sh_direction.cuh"
+// Four aligned BF16 coefficients of a contiguous SH3 warp. Groups may
+// cross one row boundary; the mask preserves the inactive row's state.
+struct __align__(8) BFloat4 { __nv_bfloat162 lo, hi; };
+
+__device__ inline void update_four_bf16(lite_raster::AdamGroup a,int64_t dst,float4 gradient,unsigned mask) {
+    auto *param=reinterpret_cast<BFloat4*>(a.param)+dst/4;
+    auto *first=reinterpret_cast<BFloat4*>(a.first)+dst/4;
+    auto *second=reinterpret_cast<BFloat4*>(a.second)+dst/4;
+    const BFloat4 p=*param,m=*first,v=*second;
+    __nv_bfloat16 pp[4]={p.lo.x,p.lo.y,p.hi.x,p.hi.y};
+    __nv_bfloat16 mm[4]={m.lo.x,m.lo.y,m.hi.x,m.hi.y};
+    __nv_bfloat16 vv[4]={v.lo.x,v.lo.y,v.hi.x,v.hi.y};
+    const float gg[4]={gradient.x,gradient.y,gradient.z,gradient.w};
+    #pragma unroll
+    for (int k=0;k<4;++k) if (mask&(1u<<k)) {
+        const float g=gg[k],m=a.beta1*__bfloat162float(mm[k])+(1.f-a.beta1)*g;
+        const float v=a.beta2*__bfloat162float(vv[k])+(1.f-a.beta2)*g*g;
+        const unsigned index=static_cast<unsigned>(dst+k),random=mix32(index^a.seed);
+        mm[k]=stochastic(m,random);
+        vv[k]=stochastic(v,random>>16);
+        pp[k]=stochastic(__bfloat162float(pp[k])+__fdiv_rn(-a.lr*m,__fsqrt_rn(v)+a.eps),
+                         mix32(index^a.seed^0xd1b54a35u));
+    }
+    *param={__halves2bfloat162(pp[0],pp[1]),__halves2bfloat162(pp[2],pp[3])};
+    *first={__halves2bfloat162(mm[0],mm[1]),__halves2bfloat162(mm[2],mm[3])};
+    *second={__halves2bfloat162(vv[0],vv[1]),__halves2bfloat162(vv[2],vv[3])};
+}
+
+__device__ inline void update_four_rms(lite_raster::AdamGroup a,int64_t dst,float4 gradient,unsigned mask,
+                                       const float *row_rate,int k) {
+    auto *param=reinterpret_cast<BFloat4*>(a.param)+dst/4;
+    const BFloat4 p=*param;
+    __nv_bfloat16 pp[4]={p.lo.x,p.lo.y,p.hi.x,p.hi.y};
+    const float gg[4]={gradient.x,gradient.y,gradient.z,gradient.w};
+    #pragma unroll
+    for (int j=0;j<4;++j) if (mask&(1u<<j)) {
+        const unsigned index=static_cast<unsigned>(dst+j);
+        pp[j]=stochastic(__bfloat162float(pp[j])-row_rate[(k+j)/45]*gg[j],
+                         mix32(index^a.seed^0xd1b54a35u));
+    }
+    *param={__halves2bfloat162(pp[0],pp[1]),__halves2bfloat162(pp[2],pp[3])};
+}
+
 struct ColorGroups { lite_raster::AdamGroup dc, rest; };
 
-template<int Degree>
-__global__ void color_backward_step(Buffers a, const int64_t *ids, ColorGroups groups, int n, int capacity, int cameras) {
+template<int Degree, bool Direction, bool BF16, int Format=-1>
+__global__ void color_backward_step(Buffers a, const int64_t *ids, ColorGroups groups, int n, int capacity,
+                                     int cameras, float3 *direction, bool selective) {
     constexpr int bands = (Degree + 1) * (Degree + 1);
     constexpr int active_width = (bands - 1) * 3, pitch = active_width | 1;
-    __shared__ float tile[4][32][pitch];
+    __shared__ __align__(16) float tile[4][32][pitch];
+    __shared__ float row_rate[4][32];
+    __shared__ bool selected[4][32];
     int i = blockIdx.x * blockDim.x + threadIdx.x, lane = threadIdx.x % 32;
     int warp_id = threadIdx.x / 32, start = i - lane;
     if (start >= n) return;
     int row = i < n ? ids[i] : 0;
-    if (i < n) {
+    bool active = i < n;
+    if (selective && active) {
+        active = false;
+        for (int camera=0;camera<cameras;++camera) {
+            const int j=camera*n+i;
+            const uint8_t mask=a.gate[j];
+            const float *g=a.rgb+3*int64_t(j);
+            active |= ((mask&1)&&g[0]!=0.f) || ((mask&2)&&g[1]!=0.f) || ((mask&4)&&g[2]!=0.f);
+        }
+    }
+    const unsigned active_mask=__ballot_sync(0xffffffff,active);
+    if (!active_mask) {
+        if constexpr (Direction) if (i<n)
+            for (int camera=0;camera<cameras;++camera) direction[camera*n+i]=float3{};
+        return;
+    }
+    selected[warp_id][lane]=active;
+    if constexpr (Direction && Degree>0) {
+        load_active_coefficients<active_width,pitch,BF16>(&tile[warp_id][0][0],groups.rest.param,row,start,n,capacity,active_mask);
+    }
+    if constexpr (Direction) if (i<n) {
+        for (int camera=0;camera<cameras;++camera) {
+            const int j=camera*n+i;
+            float3 g{};
+            if (active) {
+                const float *u=a.rgb+3*int64_t(j);
+                const uint8_t mask=a.gate[j];
+                g={mask&1?u[0]:0.f,mask&2?u[1]:0.f,mask&4?u[2]:0.f};
+            }
+            direction[j]=(g.x!=0.f || g.y!=0.f || g.z!=0.f) ? direction_grad<Degree>(a.dirs[j],g,tile[warp_id][lane]) : float3{};
+        }
+    }
+    if (active) {
         float dc[3];
         evaluate_views<Degree, true>(a, i, n, cameras, bands, dc, tile[warp_id][lane]);
         for (int c = 0; c < 3; ++c) adam_update(groups.dc, int64_t(row)*3+c, dc[c]);
+        if (groups.rest.moment_format>=2 && capacity>1) {
+            float norm=0.f;
+            for (int j=0;j<active_width;++j) norm+=tile[warp_id][lane][j]*tile[warp_id][lane][j];
+            const float v=groups.rest.beta2*groups.rest.second[row]+(1.f-groups.rest.beta2)*(norm/(active_width?active_width:1));
+            groups.rest.second[row]=v;
+            row_rate[warp_id][lane]=__fdiv_rn(groups.rest.lr,__fsqrt_rn(v)+groups.rest.eps);
+        } else row_rate[warp_id][lane]=0.f;
     }
     __syncwarp();
     // All lanes participate in the shuffle, including the last partial warp.
     int width = (capacity - 1) * 3;
-    for (int j = lane; j < 32*width; j += 32) {
+    if constexpr (BF16) {
+        if constexpr (Degree==3 && Format>=0) {
+            const int base=__shfl_sync(0xffffffff,row,0);
+            const bool consecutive=__all_sync(0xffffffff,start+lane<n && row==base+lane);
+            if constexpr (Format==1 || Format==3) if (consecutive && capacity==16 && !(base&3)) {
+                const int64_t offset=int64_t(base)*45;
+                const auto *flat=reinterpret_cast<const float4*>(&tile[warp_id][0][0]);
+                #pragma unroll 4
+                for (int j=lane;j<32*45/4;j+=32) {
+                    const int k=4*j,first=k/45,last=(k+3)/45;
+                    unsigned mask=(active_mask&(1u<<first))?15u:0u;
+                    if (first!=last) {
+                        const unsigned low=(1u<<(45-k%45))-1;
+                        mask=(mask&low)|((active_mask&(1u<<last))?(15u^low):0u);
+                    }
+                    if (mask) {
+                        if constexpr (Format==1) update_four_bf16(groups.rest,offset+k,flat[j],mask);
+                        else update_four_rms(groups.rest,offset+k,flat[j],mask,row_rate[warp_id],k);
+                    }
+                }
+                return;
+            }
+            if (consecutive && capacity==16 && !(base&1)) {
+                constexpr int width=45;
+                const int64_t offset=int64_t(base)*width;
+                #pragma unroll 4
+                for (int j=lane;j<16*width;j+=32) {
+                    const int k=2*j,r0=k/width,r1=(k+1)/width,c=k%width;
+                    if (r0==r1) {
+                        if (active_mask&(1u<<r0))
+                            lite_raster::adam_update_pair<Format>(groups.rest,offset+k,
+                                {tile[warp_id][r0][c],tile[warp_id][r0][c+1]},row_rate[warp_id][r0]);
+                    } else {
+                        if (active_mask&(1u<<r0))
+                            lite_raster::adam_update_format<Format,true>(groups.rest,offset+k,tile[warp_id][r0][c],row_rate[warp_id][r0]);
+                        if (active_mask&(1u<<r1))
+                            lite_raster::adam_update_format<Format,true>(groups.rest,offset+k+1,tile[warp_id][r1][0],row_rate[warp_id][r1]);
+                    }
+                }
+                return;
+            }
+        }
+        const int groups_per_row=(width+2)/2;
+        for (int j=lane;j<32*groups_per_row;j+=32) {
+            const int r=j/groups_per_row,g=j%groups_per_row;
+            const int dst=__shfl_sync(0xffffffff,row,r);
+            if (!selected[warp_id][r]) continue;
+            const int64_t offset=int64_t(dst)*width;
+            const int c=2*g-(offset&1);
+            if (c>=0 && c+1<width) {
+                const float2 grad={c<active_width?tile[warp_id][r][c]:0.f,
+                                   c+1<active_width?tile[warp_id][r][c+1]:0.f};
+                if constexpr (Format>=0)
+                    lite_raster::adam_update_pair<Format>(groups.rest,offset+c,grad,row_rate[warp_id][r]);
+                else lite_raster::adam_update_selected_pair(groups.rest,offset+c,grad,row_rate[warp_id][r]);
+            } else if (c<width) {
+                const int k=max(0,c);
+                const float grad=k<active_width?tile[warp_id][r][k]:0.f;
+                if constexpr (Format>=0)
+                    lite_raster::adam_update_format<Format,true>(groups.rest,offset+k,grad,row_rate[warp_id][r]);
+                else lite_raster::adam_update_selected<true>(groups.rest,offset+k,grad,row_rate[warp_id][r]);
+            }
+        }
+    } else for (int j = lane; j < 32*width; j += 32) {
         int r = j / width, c = j % width;
         int dst = __shfl_sync(0xffffffff, row, r);
-        if (start + r < n) {
+        if (selected[warp_id][r]) {
             float grad = c < active_width ? tile[warp_id][r][c] : 0.f;
-            adam_update(groups.rest, int64_t(dst)*width+c, grad);
+            lite_raster::adam_update_selected<BF16>(groups.rest, int64_t(dst)*width+c, grad,row_rate[warp_id][r]);
         }
     }
 }
 } // namespace
 
-extern "C" int colors_adam(void **p, const lite_raster::AdamGroup *groups, int n, int degree,
-                           int capacity, int cameras, cudaStream_t stream) {
+template<bool Direction,bool BF16>
+int launch_colors_adam(void **p, const lite_raster::AdamGroup *groups, int n, int degree,
+                       int capacity, int cameras, cudaStream_t stream, bool selective) {
     if (!n) return cudaSuccess;
     Buffers a{(const float3 *)p[1], nullptr, nullptr, nullptr, (float *)p[3], (uint8_t *)p[2]};
     ColorGroups sh{groups[0], groups[1]};
-#define STEP(d) case d: color_backward_step<d><<<(n+127)/128,128,0,stream>>>(a,(int64_t *)p[0],sh,n,capacity,cameras); break
+    float3 *direction = Direction ? static_cast<float3 *>(p[4]) : nullptr;
+    if constexpr (BF16) if (degree==3 && capacity==16) {
+        // A contiguous tensor may still start at a nonzero storage offset.
+        const uintptr_t addresses = reinterpret_cast<uintptr_t>(sh.rest.param) |
+            reinterpret_cast<uintptr_t>(sh.rest.first) | reinterpret_cast<uintptr_t>(sh.rest.second);
+        if (sh.rest.moment_format==1 && addresses%alignof(BFloat4)==0) {
+            color_backward_step<3,Direction,true,1><<<(n+127)/128,128,0,stream>>>(a,(int64_t *)p[0],sh,n,capacity,cameras,direction,selective);
+            return cudaGetLastError();
+        }
+        if (sh.rest.moment_format==3 && reinterpret_cast<uintptr_t>(sh.rest.param)%alignof(BFloat4)==0) {
+            color_backward_step<3,Direction,true,3><<<(n+127)/128,128,0,stream>>>(a,(int64_t *)p[0],sh,n,capacity,cameras,direction,selective);
+            return cudaGetLastError();
+        }
+    }
+#define STEP(d) case d: color_backward_step<d,Direction,BF16><<<(n+127)/128,128,0,stream>>>(a,(int64_t *)p[0],sh,n,capacity,cameras,direction,selective); break
     switch (degree) {
         STEP(0); STEP(1); STEP(2); STEP(3); STEP(4);
         default: return cudaErrorInvalidValue;
     }
 #undef STEP
     return cudaGetLastError();
+}
+
+extern "C" int colors_adam(void **p,const lite_raster::AdamGroup *groups,int n,int degree,int capacity,int cameras,cudaStream_t stream) {
+    return launch_colors_adam<false,false>(p,groups,n,degree,capacity,cameras,stream,false);
+}
+
+extern "C" int colors_adam_ex(void **p,const lite_raster::AdamGroup *groups,int n,int degree,int capacity,int cameras,
+                              cudaStream_t stream,bool direction,bool selective) {
+    if (groups[1].parameter_bf16) {
+        if (direction) return launch_colors_adam<true,true>(p,groups,n,degree,capacity,cameras,stream,selective);
+        return launch_colors_adam<false,true>(p,groups,n,degree,capacity,cameras,stream,selective);
+    }
+    if (direction) return launch_colors_adam<true,false>(p,groups,n,degree,capacity,cameras,stream,selective);
+    return launch_colors_adam<false,false>(p,groups,n,degree,capacity,cameras,stream,selective);
 }

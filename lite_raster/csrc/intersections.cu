@@ -101,3 +101,7 @@ extern "C" int encode_offsets(const int64_t *keys, int n, int *offsets, int tile
     tile_offsets<<<(tiles-1)/256+1,256,0,stream>>>(keys,n,offsets,tiles);
     return cudaGetLastError();
 }
+
+// Both exact alternatives share native ellipse enumeration and the default pair sort.
+#include "packed_sort.cuh"
+#include "two_stage_sort.cuh"

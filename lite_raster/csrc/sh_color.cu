@@ -7,27 +7,25 @@ constexpr float band1_scale = 0.48860251190292f;
 
 // The first band keeps its common scalar outside the dot product in forward,
 // as in gsplat. Higher bands use the same normalized real SH recurrence.
-template<int Degree>
-__device__ void sh_basis(float3 direction, float *b) {
+template<int Degree, class T>
+__device__ void normalized_sh_basis(T x, T y, T z, T *b) {
     if constexpr (Degree == 0) return;
-    float inv = rsqrtf(direction.x * direction.x + direction.y * direction.y + direction.z * direction.z);
-    float x = direction.x * inv, y = direction.y * inv, z = direction.z * inv;
     b[1] = -y;
     b[2] = z;
     b[3] = -x;
     if constexpr (Degree < 2) return;
-    float z2 = z * z;
-    float c1 = x * x - y * y, s1 = 2.f * x * y;
-    float a = -1.092548430592079f * z;
+    T z2 = z * z;
+    T c1 = x * x - y * y, s1 = 2.f * x * y;
+    T a = -1.092548430592079f * z;
     b[4] = 0.5462742152960395f * s1;
     b[5] = a * y;
     b[6] = 0.9461746957575601f * z2 - 0.3153915652525201f;
     b[7] = a * x;
     b[8] = 0.5462742152960395f * c1;
     if constexpr (Degree < 3) return;
-    float c2 = x * c1 - y * s1, s2 = x * s1 + y * c1;
-    float d = -2.285228997322329f * z2 + 0.4570457994644658f;
-    float e = 1.445305721320277f * z;
+    T c2 = x * c1 - y * s1, s2 = x * s1 + y * c1;
+    T d = -2.285228997322329f * z2 + 0.4570457994644658f;
+    T e = 1.445305721320277f * z;
     b[9] = -0.5900435899266435f * s2;
     b[10] = e * s1;
     b[11] = d * y;
@@ -36,10 +34,10 @@ __device__ void sh_basis(float3 direction, float *b) {
     b[14] = e * c1;
     b[15] = -0.5900435899266435f * c2;
     if constexpr (Degree < 4) return;
-    float c3 = x * c2 - y * s2, s3 = x * s2 + y * c2;
-    float f = z * (-4.683325804901025f * z2 + 2.007139630671868f);
-    float g = 3.31161143515146f * z2 - 0.47308734787878f;
-    float h = -1.770130769779931f * z;
+    T c3 = x * c2 - y * s2, s3 = x * s2 + y * c2;
+    T f = z * (-4.683325804901025f * z2 + 2.007139630671868f);
+    T g = 3.31161143515146f * z2 - 0.47308734787878f;
+    T h = -1.770130769779931f * z;
     b[16] = 0.6258357354491763f * s3;
     b[17] = h * s2;
     b[18] = g * s1;
@@ -49,6 +47,15 @@ __device__ void sh_basis(float3 direction, float *b) {
     b[22] = g * c1;
     b[23] = h * c2;
     b[24] = 0.6258357354491763f * c3;
+}
+
+
+template<int Degree>
+__device__ void sh_basis(float3 direction, float *b) {
+    if constexpr (Degree > 0) {
+        const float inv = rsqrtf(direction.x * direction.x + direction.y * direction.y + direction.z * direction.z);
+        normalized_sh_basis<Degree>(direction.x*inv,direction.y*inv,direction.z*inv,b);
+    }
 }
 
 template<int Band>

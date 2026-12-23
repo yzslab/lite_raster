@@ -6,6 +6,9 @@ namespace lite_raster {
 struct AdamGroup {
     float *param, *first, *second;
     float lr, beta1, beta2, eps;
+    int moment_format;  // 0 FP32, 1 BF16, 2 row Adam, 3 row RMSProp.
+    bool parameter_bf16;
+    uint32_t seed;
 };
 
 struct ProjectionArgs {
@@ -19,6 +22,8 @@ struct ProjectionArgs {
     int cameras;
     const float *sort_direction;  // [B, 2] camera-space slopes
     uint32_t *sort_keys;  // [B, N] optional sortable depth keys
+    int *tile_counts;
+    int tile_size;
 };
 struct ProjectionStep {
     AdamGroup groups[4]; // mean, log scale, raw quaternion, opacity logit
@@ -27,6 +32,9 @@ struct ProjectionStep {
     float *opacity;
     const float *d_opacity, *d_scale;
     bool geometry_grad;
+    const float *raw[4]; // Read-only raw geometry, independent of active optimizer groups.
+    bool recompute;
+    bool selective;
 };
 
 struct TilePairs {

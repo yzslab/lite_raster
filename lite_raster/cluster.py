@@ -6,7 +6,7 @@ from .backend import check_launch, gpu_cc, library, pointer
 
 
 @torch.no_grad()
-def visible_rows(pre, means, scales, order, row_clusters, size, eps):
+def visible_rows(pre, means, scales, order, row_clusters, size, eps, *, opacity_aware_radius=False):
     """Return unique global row IDs in the original order, preserving equal-depth ties."""
     view, intrinsics, (width, height), _ = pre
     n = means.shape[0]
@@ -24,7 +24,8 @@ def visible_rows(pre, means, scales, order, row_clusters, size, eps):
     buffers = [t.contiguous() for t in (means, scales, order, view, intrinsics)]
     visible = means.new_empty((1 + (n - 1) // size,), dtype=torch.bool)
     with torch.cuda.device(means.device):
-        cull = library("cluster_cull", gpu_cc(means.device)).cluster_cull
+        cull = library("cluster_cull", gpu_cc(means.device),
+                       variant=("opacity_aware",) if opacity_aware_radius else ()).cluster_cull
         check_launch(cull(*map(pointer, buffers), n, size, width, height, b, eps, pointer(visible),
                           torch.cuda.current_stream().cuda_stream))
     # Materializing the exact size incurs one device-to-host size synchronization.
@@ -61,8 +62,14 @@ class ClusterBounds:
     """Exact bounds for physical, consecutive 128-row clusters on one CUDA stream."""
     size = 128
 
-    def __init__(self, means, scales):
+    def __init__(self, means, scales, *, size=None, cached=False, opacity_aware_radius=False):
         import weakref
+        if size is not None:
+            self.size = size
+        if self.size not in (32,64,128) or (self.size != 128 and not cached):
+            raise ValueError("Smaller cluster widths require the cached bounds implementation")
+        self.cached = cached
+        self.opacity_aware_radius = opacity_aware_radius
         self.model = (weakref.ref(means), weakref.ref(scales))
         self.n = len(means)
         self.device = means.device
@@ -74,6 +81,7 @@ class ClusterBounds:
         self.visible = means.new_empty(self.blocks, dtype=torch.bool)
         self.selected = means.new_empty(self.blocks, dtype=torch.int32)
         self.count = means.new_empty((), dtype=torch.int32)
+        self.counts = means.new_empty(((self.blocks+255)//256,), dtype=torch.int32) if cached else None
         self.versions = None
         self.last_rows = None
 
@@ -111,17 +119,27 @@ class ClusterBounds:
         versions = (means._version, scales._version)
         dirty, refresh_count = self._refresh_range((means, scales), versions, updates)
         with torch.cuda.device(means.device):
-            lib = library("cluster_bounds", gpu_cc(means.device))
+            variant = ("opacity_aware",) if self.opacity_aware_radius else ()
+            lib = (library("cluster_bounds_cached", gpu_cc(means.device), 0, self.size, variant) if self.cached else
+                   library("cluster_bounds", gpu_cc(means.device), variant=variant))
             if refresh_count:
                 positions, log_scales = means.contiguous(), scales.contiguous()
-                check_launch(lib.refresh_bounds(pointer(positions), pointer(log_scales), self.n,
+                refresh = lib.cached_refresh if self.cached else lib.refresh_bounds
+                check_launch(refresh(pointer(positions), pointer(log_scales), self.n,
                                                 pointer(dirty), refresh_count, pointer(self.endpoints),
                                                 pointer(self.max_scales), self.stream))
             matrices = (view.contiguous(), intrinsics.contiguous())
-            check_launch(lib.cluster_cull(*map(pointer, (self.endpoints, self.max_scales, self.order, *matrices)),
-                                          2 * self.blocks, 2, width, height, b, eps, pointer(self.visible), self.stream))
-            check_launch(lib.select_blocks(pointer(self.visible), self.blocks, self.n, pointer(self.selected),
-                                          pointer(self.count), self.stream))
+            if self.cached:
+                check_launch(lib.cached_cull(*map(pointer, (self.endpoints, self.max_scales, *matrices)),
+                                             self.blocks, width, height, b, eps, pointer(self.visible),
+                                             pointer(self.counts), self.stream))
+                check_launch(lib.cached_select(pointer(self.visible), self.blocks, self.n, pointer(self.counts),
+                                               pointer(self.selected), pointer(self.count), self.stream))
+            else:
+                check_launch(lib.cluster_cull(*map(pointer, (self.endpoints, self.max_scales, self.order, *matrices)),
+                                              2 * self.blocks, 2, width, height, b, eps, pointer(self.visible), self.stream))
+                check_launch(lib.select_blocks(pointer(self.visible), self.blocks, self.n, pointer(self.selected),
+                                              pointer(self.count), self.stream))
             rows = means.new_empty(int(self.count.item()), dtype=torch.long)
             check_launch(lib.expand_rows(pointer(self.selected), len(rows), pointer(rows), self.stream))
         self.versions, self.last_rows = versions, rows

@@ -5,7 +5,10 @@
 #include <cstdint>
 
 namespace {
-constexpr int Threads = 128;
+#ifndef CLUSTER_THREADS
+#define CLUSTER_THREADS 128
+#endif
+constexpr int Threads = CLUSTER_THREADS;
 struct Bounds {
     float3 lo, hi;
     float scale;
@@ -59,8 +62,13 @@ __device__ bool in_frustum(float3 c, float3 e, float max_scale, const float *vie
     }
     // radius*z <= 3*smax*||R||*max(fx,fy)*sqrt(1+lx^2+ly^2) + pad*z.
     // pad covers the blur, the .01 discriminant floor, and pixel rounding.
-    float support = 3.01f * max_scale * fmaxf(fx, fy) * sqrtf(stretch2 * (1.f + lx * lx + ly * ly));
-    float pad = 1.01f + 3.01f * sqrtf(fmaxf(0.f, eps) + .1f);
+#ifdef OPACITY_AWARE_RADIUS
+    constexpr float extent_factor=3.34f;
+#else
+    constexpr float extent_factor=3.01f;
+#endif
+    float support = extent_factor * max_scale * fmaxf(fx, fy) * sqrtf(stretch2 * (1.f + lx * lx + ly * ly));
+    float pad = 1.01f + extent_factor * sqrtf(fmaxf(0.f, eps) + .1f);
     bool outside = upper(make_float3(0, 0, 1), view, c, e) < .01f ||
                    upper(make_float3(0, 0, -1), view, c, e) < -1.e10f ||
                    upper(make_float3(fx, 0, cx + pad), view, c, e) < -support ||

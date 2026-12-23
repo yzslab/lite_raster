@@ -7,6 +7,7 @@
 #include "adam.cuh"
 #include "pinhole.cuh"
 #include "rade_geometry.cuh"
+#include "tile_intersections.cuh"
 
 namespace {
 using namespace gsplat;
@@ -84,32 +85,47 @@ __device__ M mm(M a, M b) {
 }
 
 struct NoStep {};
+struct Activated { V mean, scale; Q quat; float alpha, length; };
+struct CountOnly { __device__ void span(int, int, int, bool) {} };
+
+__device__ __forceinline__ Activated activate_row(const lite_raster::ProjectionStep &step, int64_t row) {
+    const V mean = glm::make_vec3(step.raw[0]+3*row), raw = glm::make_vec3(step.raw[1]+3*row);
+    const V scale(expf(raw.x), expf(raw.y), expf(raw.z));
+    const Q q = glm::make_vec4(step.raw[2]+4*row);
+    const float xy = __fadd_rn(__fmul_rn(q.x,q.x),__fmul_rn(q.y,q.y));
+    const float zw = __fadd_rn(__fmul_rn(q.z,q.z),__fmul_rn(q.w,q.w));
+    const float length = __fsqrt_rn(__fadd_rn(xy,zw)), norm = fmaxf(length,1e-12f);
+    const Q quat(__fdiv_rn(q.x,norm),__fdiv_rn(q.y,norm),__fdiv_rn(q.z,norm),__fdiv_rn(q.w,norm));
+    const float alpha = __fdiv_rn(1.f,1.f+expf(-step.raw[3][row]));
+    return {mean, scale, quat, alpha, length};
+}
 
 __device__ void update_geometry(const lite_raster::ProjectionArgs &a, const lite_raster::ProjectionStep &step,
-                                int i, V gm, V gs, Q gq, float opacity_grad) {
+                                int i, V gm, V gs, Q gq, float opacity_grad, const Activated *active = nullptr) {
     const int64_t row = step.ids[i];
     if (step.geometry_grad) {
-        const Q q = glm::make_vec4(a.quat + 4*i);
-        float length = step.length[i], norm = fmaxf(length, 1.e-12f);
+        const Q q = active ? active->quat : glm::make_vec4(a.quat + 4*i);
+        float length = active ? active->length : step.length[i], norm = fmaxf(length, 1.e-12f);
         float dot = length >= 1.e-12f ? q[0]*gq[0] + q[1]*gq[1] + q[2]*gq[2] + q[3]*gq[3] : 0.f;
-        for (int j = 0; j < 3; ++j) adam_update(step.groups[0], row*3+j, gm[j]);
+        for (int j = 0; j < 3; ++j) lite_raster::adam_update_selected<false>(step.groups[0], row*3+j, gm[j]);
         for (int j = 0; j < 4; ++j)
-            adam_update(step.groups[2], row*4+j, __fdiv_rn(gq[j] - q[j]*dot, norm));
+            lite_raster::adam_update_selected<false>(step.groups[2], row*4+j, __fdiv_rn(gq[j] - q[j]*dot, norm));
     }
     if (step.geometry_grad || step.d_scale) {
         gs += grad3(step.d_scale, i);
         for (int j = 0; j < 3; ++j)
-            adam_update(step.groups[1], row*3+j, a.scale[3*i+j] * gs[j]);
+            lite_raster::adam_update_selected<false>(step.groups[1], row*3+j, (active ? active->scale[j] : a.scale[3*i+j]) * gs[j]);
     }
     if (step.d_opacity) {
-        float alpha = step.alpha[i];
-        adam_update(step.groups[3], row, opacity_grad * (1.f - alpha) * alpha);
+        float alpha = active ? active->alpha : step.alpha[i];
+        lite_raster::adam_update_selected<false>(step.groups[3], row, opacity_grad * (1.f - alpha) * alpha);
     }
 }
 
-template<int Mode, bool Back, bool WriteSortKeys, class Step>
+template<int Mode, bool Back, bool WriteSortKeys, bool Count=false, class Step>
 __device__ __forceinline__ void project_view(lite_raster::ProjectionArgs a, Step step, int i,
-                                             V &sum_m, V &sum_s, Q &sum_q, float opacity_comp_grad = 0.f) {
+                                             V &sum_m, V &sum_s, Q &sum_q, float opacity_comp_grad = 0.f,
+                                             const Activated *active = nullptr) {
     constexpr bool fused = !std::is_same_v<Step, NoStep>;
     constexpr bool plane = Mode & Planes, normal = Mode & Normals, legacy = Mode & Legacy;
     int *radii = static_cast<int *>(a.out[Radius]);
@@ -118,7 +134,8 @@ __device__ __forceinline__ void project_view(lite_raster::ProjectionArgs a, Step
         if (!radii[i]) return;
     } else {
         radii[i] = 0;
-        if constexpr (fused) step.opacity[i] = a.out[Compensation] ? 0.f : step.alpha[i];
+        if constexpr (Count) a.tile_counts[i] = 0;
+        if constexpr (fused) step.opacity[i] = a.out[Compensation] ? 0.f : (active ? active->alpha : step.alpha[i]);
         put3(out3(a.out[Direction], i), V(0.f));
         if (a.out[Compensation]) static_cast<float *>(a.out[Compensation])[i] = 0.f;
         if constexpr (legacy) {
@@ -131,11 +148,11 @@ __device__ __forceinline__ void project_view(lite_raster::ProjectionArgs a, Step
 
     const float *v = a.view;
     const M R(v[0],v[4],v[8], v[1],v[5],v[9], v[2],v[6],v[10]);
-    const V mean = glm::make_vec3(a.mean + 3*i), t(v[3],v[7],v[11]);
+    const V mean = active ? active->mean : glm::make_vec3(a.mean + 3*i), t(v[3],v[7],v[11]);
     const V m = R * mean + t;
-    if constexpr (!Back) if (m.z < 0.01f || m.z > 1e10f) return;
-    const V s = glm::make_vec3(a.scale + 3*i);
-    const Q quat = glm::make_vec4(a.quat + 4*i);
+    if constexpr (!Back) if (!(m.z >= 0.01f && m.z <= 1e10f)) return;
+    const V s = active ? active->scale : glm::make_vec3(a.scale + 3*i);
+    const Q quat = active ? active->quat : glm::make_vec4(a.quat + 4*i);
     const M axes = quat_to_rotmat(quat), cov = covariance(axes, s);
     const M cov_c = camera_covariance(R, cov);
     const float fx = a.K[0], fy = a.K[4], cx = a.K[2], cy = a.K[5];
@@ -149,13 +166,26 @@ __device__ __forceinline__ void project_view(lite_raster::ProjectionArgs a, Step
         const float det = add_blur(a.eps, c2, compensation);
         if (det <= 0.f) return;
         inverse(c2, inv);
+#ifdef OPACITY_AWARE_RADIUS
+        float ext=3.33f;
+        if constexpr (fused) {
+            const float opacity=(active ? active->alpha : step.alpha[i])*(a.out[Compensation]?compensation:1.f);
+            if (!(opacity>=1.f/255.f)) return;
+            ext=fminf(ext,sqrtf(2.f*__logf(opacity*255.f)));
+        }
+        const float rx=ceilf(ext*sqrtf(fmaxf(c2[0][0],0.f))),ry=ceilf(ext*sqrtf(fmaxf(c2[1][1],0.f)));
+        if (!(rx>0.f && ry>0.f) || (rx<=a.clip && ry<=a.clip) || xy.x+rx<=0 || xy.x-rx>=a.w ||
+            xy.y+ry<=0 || xy.y-ry>=a.h) return;
+        radii[i]=int(fmaxf(rx,ry));
+#else
         const float half_trace = .5f * (c2[0][0] + c2[1][1]);
         const float radius = ceilf(3.f * sqrtf(half_trace + sqrtf(fmaxf(.01f, half_trace*half_trace-det))));
         if (radius <= a.clip || xy.x+radius <= 0 || xy.x-radius >= a.w ||
             xy.y+radius <= 0 || xy.y-radius >= a.h) return;
         radii[i] = int(radius);
+#endif
         if constexpr (fused)
-            if (a.out[Compensation]) step.opacity[i] = step.alpha[i] * compensation;
+            if (a.out[Compensation]) step.opacity[i] = (active ? active->alpha : step.alpha[i]) * compensation;
         float *pos = static_cast<float *>(a.out[XY]) + 2*i;
         pos[0] = xy.x; pos[1] = xy.y;
         static_cast<float *>(a.out[Z])[i] = m.z;
@@ -167,6 +197,12 @@ __device__ __forceinline__ void project_view(lite_raster::ProjectionArgs a, Step
             a.sort_keys[i] = bits ^ ((0u - (bits >> 31)) | 0x80000000u);
         }
         put3(out3(a.out[Conic], i), V(inv[0][0], inv[0][1], inv[1][1]));
+        if constexpr (Count) {
+            CountOnly counter;
+            a.tile_counts[i] = lite_raster::precise_tiles(
+                make_float2(xy.x,xy.y), inv[0][0], inv[0][1], inv[1][1], step.opacity[i], a.tile_size,
+                (a.w-1)/a.tile_size+1, (a.h-1)/a.tile_size+1, counter);
+        }
         put3(out3(a.out[Direction], i), dir);
         if (a.out[Compensation]) static_cast<float *>(a.out[Compensation])[i] = compensation;
         if constexpr (legacy) {
@@ -280,6 +316,7 @@ __device__ __forceinline__ lite_raster::ProjectionArgs camera_args(lite_raster::
         a.sort_keys += base;
     }
     if (a.gv) a.gv += 16 * camera;
+    if (a.tile_counts) a.tile_counts += base;
     constexpr int widths[] = {1, 2, 1, 3, 3, 3, 1, 1, 3, 3};
     #pragma unroll
     for (int k = 0; k < 10; ++k) {
@@ -292,7 +329,17 @@ __device__ __forceinline__ lite_raster::ProjectionArgs camera_args(lite_raster::
     return a;
 }
 
-template<int Mode, bool Back, bool WriteSortKeys, class Step>
+__device__ bool has_projection_gradient(const lite_raster::ProjectionArgs &a,int i) {
+    if (!static_cast<const int *>(a.out[Radius])[i]) return false;
+    constexpr int widths[] = {0,2,1,3,3,3,1,1,3,3};
+    #pragma unroll
+    for (int k=1;k<10;++k) if (a.up[k])
+        for (int c=0;c<widths[k];++c)
+            if (a.up[k][int64_t(i)*widths[k]+c]!=0.f) return true;
+    return false;
+}
+
+template<int Mode, bool Back, bool WriteSortKeys, class Step, bool Recompute = false, bool Selective = false, bool Single = false>
 __global__ void project(lite_raster::ProjectionArgs a, Step step) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= a.n) return;
@@ -303,25 +350,44 @@ __global__ void project(lite_raster::ProjectionArgs a, Step step) {
         if constexpr (fused) step.opacity += int64_t(blockIdx.y) * a.n;
         project_view<Mode, false, WriteSortKeys>(camera_args<WriteSortKeys>(a, blockIdx.y), step, i, gm, gs, gq);
     } else {
+        Activated activated{};
+        const Activated *active = nullptr;
+        if constexpr (Recompute) {
+            activated = activate_row(step, step.ids[i]);
+            active = &activated;
+        }
         float opacity_grad = 0.f;
-        for (int c = 0; c < a.cameras; ++c) {
-            auto view = camera_args<false>(a, c);
+        bool signal = false;
+        for (int c = 0; c < (Single ? 1 : a.cameras); ++c) {
+            auto view = Single ? a : camera_args<false>(a, c);
             float comp_grad = 0.f;
+            bool view_signal = true;
             if constexpr (fused) {
+                if constexpr (Selective) {
+                    view_signal = has_projection_gradient(view,i);
+                    signal |= view_signal;
+                }
                 if (step.d_opacity) {
                     const float g = step.d_opacity[int64_t(c) * a.n + i];
+                    if constexpr (Selective) signal |= g!=0.f;
                     if (view.out[Compensation]) {
-                        comp_grad = __fmul_rn(g, step.alpha[i]);
+                        comp_grad = __fmul_rn(g, active ? active->alpha : step.alpha[i]);
                         opacity_grad += g * static_cast<const float *>(view.out[Compensation])[i];
                     } else {
                         opacity_grad += g;
                     }
                 }
             }
-            project_view<Mode, true, false>(view, step, i, gm, gs, gq, comp_grad);
+            if constexpr (Selective)
+                if (!view_signal && comp_grad==0.f && !view.stats[0] && !view.stats[2] && !view.gv) continue;
+            project_view<Mode, true, false>(view, step, i, gm, gs, gq, comp_grad, active);
         }
         if constexpr (fused) {
-            update_geometry(a, step, i, gm, gs, gq, opacity_grad);
+            if constexpr (Selective) if (step.d_scale) {
+                const V g=grad3(step.d_scale,i);
+                signal |= g.x!=0.f || g.y!=0.f || g.z!=0.f;
+            }
+            if (!Selective || signal) update_geometry(a, step, i, gm, gs, gq, opacity_grad, active);
         } else {
             if (a.gm) put3(a.gm + 3*i, gm);
             if (a.gs) put3(a.gs + 3*i, gs);
@@ -330,10 +396,73 @@ __global__ void project(lite_raster::ProjectionArgs a, Step step) {
     }
 }
 
+template<int Mode, bool WriteSortKeys, bool Recompute, bool Count, bool Single = false>
+__global__ void gather_project(lite_raster::ProjectionArgs a, lite_raster::ProjectionStep step) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= a.n) return;
+    const Activated active = activate_row(step, step.ids[i]);
+    put3(const_cast<float*>(a.scale)+3*i, active.scale);
+    if constexpr (!Recompute) {
+        put3(const_cast<float*>(a.mean)+3*i, active.mean);
+        for (int j=0;j<4;++j) const_cast<float*>(a.quat)[4*i+j] = active.quat[j];
+        const_cast<float*>(step.alpha)[i] = active.alpha;
+        const_cast<float*>(step.length)[i] = active.length;
+    }
+    V gm(0.f), gs(0.f); Q gq(0.f);
+    if constexpr (Single) {
+        project_view<Mode,false,WriteSortKeys,Count>(a,step,i,gm,gs,gq,0.f,&active);
+    } else for (int c=0;c<a.cameras;++c) {
+        auto view = camera_args<WriteSortKeys>(a,c);
+        auto camera_step = step;
+        camera_step.opacity += int64_t(c)*a.n;
+        project_view<Mode,false,WriteSortKeys,Count>(view,camera_step,i,gm,gs,gq,0.f,&active);
+    }
+}
+
+template<int Mode,bool Sort,bool Recompute>
+void launch_gather(const lite_raster::ProjectionArgs &a,lite_raster::ProjectionStep step,int blocks,cudaStream_t stream) {
+    if constexpr (Mode==0) if (a.cameras==1) {
+        if (a.tile_counts) gather_project<Mode,Sort,Recompute,true,true><<<blocks,128,0,stream>>>(a,step);
+        else gather_project<Mode,Sort,Recompute,false,true><<<blocks,128,0,stream>>>(a,step);
+        return;
+    }
+    if (a.tile_counts) gather_project<Mode,Sort,Recompute,true><<<blocks,128,0,stream>>>(a,step);
+    else gather_project<Mode,Sort,Recompute,false><<<blocks,128,0,stream>>>(a,step);
+}
+
 template<int Mode, class Step>
 void launch(const lite_raster::ProjectionArgs &a, cudaStream_t stream, bool back, Step step) {
     const int blocks = (a.n - 1) / 128 + 1;
+    if constexpr (!std::is_same_v<Step,NoStep>) {
+        if (step.raw[0]) {
+            if (back && step.recompute) {
+                if constexpr (Mode==0) if (a.cameras==1 && step.selective) {
+                    project<Mode,true,false,Step,true,true,true><<<blocks,128,0,stream>>>(a,step);
+                    return;
+                }
+                if (step.selective) project<Mode,true,false,Step,true,true><<<blocks,128,0,stream>>>(a,step);
+                else project<Mode,true,false,Step,true><<<blocks,128,0,stream>>>(a,step);
+                return;
+            }
+            if (!back) {
+                if (step.recompute) {
+                    if (a.sort_keys) launch_gather<Mode,true,true>(a,step,blocks,stream);
+                    else launch_gather<Mode,false,true>(a,step,blocks,stream);
+                } else {
+                    if (a.sort_keys) launch_gather<Mode,true,false>(a,step,blocks,stream);
+                    else launch_gather<Mode,false,false>(a,step,blocks,stream);
+                }
+                return;
+            }
+        }
+    }
     if (back) {
+        if constexpr (!std::is_same_v<Step,NoStep>) {
+            if (step.selective) {
+                project<Mode,true,false,Step,false,true><<<blocks,128,0,stream>>>(a,step);
+                return;
+            }
+        }
         project<Mode, true, false><<<blocks,128,0,stream>>>(a, step);
     } else if (a.sort_keys) {
         project<Mode, false, true><<<dim3(blocks, a.cameras),128,0,stream>>>(a, step);

@@ -7,6 +7,7 @@ import torch
 from ._batch import check_batch
 from ._chained import project_encode
 from .backend import AdamGroup, P, ProjectionStep, check_launch, gpu_cc, library, pointer
+from .optim import moment_format, rounding_seed
 from .preprocess import _check_rows, _gather_geometry
 from .projection import _outputs, _position_stats, _run, _sort_buffers
 
@@ -16,17 +17,25 @@ class BackwardAdam:
     geometry = ("means", "scales", "rotations", "opacities")
     colors = ("shs_dc", "shs_rest")
 
-    def __init__(self, optimizers, bounds_updates):
+    def __init__(self, optimizers, bounds_updates, *, fused_gather=False, recompute_geometry=False,
+                 fuse_tile_count=False, sh_direction_grad=False, selective_adam=False):
         self.groups = {group["name"]: (opt, group) for opt in optimizers for group in opt.param_groups}
         self.bounds_updates = bounds_updates
         self._pending_geometry = self._pending_colors = None
         self._applied = False
+        self.fused_gather = fused_gather or recompute_geometry or fuse_tile_count
+        self.recompute_geometry = recompute_geometry
+        self.fuse_tile_count = fuse_tile_count
+        self.sh_direction_grad = sh_direction_grad
+        self.selective_adam = selective_adam
 
     def _queue_geometry(self, ctx, upstream, d_opacity, d_scale):
         if self._applied or self._pending_geometry is not None:
             raise RuntimeError("Expected one projection backward per fused Adam render")
         # Autograd releases saved_tensors when this callback returns.
         self._pending_geometry = (ctx.saved_tensors, ctx.spec, ctx.position_moment_state, upstream, d_opacity, d_scale)
+        if self.recompute_geometry:
+            self._geometry_versions = tuple(p._version for p in ctx.saved_tensors[12:])
 
     def _queue_colors(self, ids, dirs, gate, params, grad, degree):
         if self._applied or self._pending_colors is not None:
@@ -45,10 +54,25 @@ class BackwardAdam:
         if any(p.grad is not None for _, group in self.groups.values() for p in group["params"]):
             raise RuntimeError("fused_backward_adam received an additional raw parameter gradient. "
                                "Use ordinary LiteGSAdam for parameter regularizers.")
-        if geometry is not None:
-            self._step_geometry(*geometry)
-        if colors is not None:
-            self._step_colors(*colors)
+        if geometry is not None and self.recompute_geometry and self._geometry_versions != tuple(
+                p._version for p in geometry[0][12:]):
+            raise RuntimeError("Raw geometry changed before the recomputed fused Adam backward")
+        if self.sh_direction_grad and colors is not None and colors[-1]>0 and colors[1].requires_grad:
+            if geometry is None:
+                raise RuntimeError("SH direction gradients require a pending fused projection backward")
+            # Read the old SH coefficients before either geometry or color parameters change.
+            geometry_binding = self._geometry_binding(*geometry, pending_direction=True)
+            color_binding = self._bind(self.colors, colors[3], (True, True))
+            direction = self._step_colors(*colors, binding=color_binding)
+            saved, spec, state, upstream, d_opacity, d_scale = geometry
+            upstream = list(upstream)
+            upstream[4] = direction if upstream[4] is None else upstream[4] + direction.reshape_as(upstream[4])
+            self._step_geometry(saved, spec, state, upstream, d_opacity, d_scale, binding=geometry_binding)
+        else:
+            if geometry is not None:
+                self._step_geometry(*geometry)
+            if colors is not None:
+                self._step_colors(*colors)
 
     def _bind(self, names, params, active):
         groups = (AdamGroup * len(names))()
@@ -61,35 +85,53 @@ class BackwardAdam:
                 raise RuntimeError(f"Expected the current trainable {name} parameter")
             state = opt.row_state(param)
             first, second = state["exp_avg"], state["exp_avg_sq"]
-            if not all(t.shape == param.shape and t.device == param.device and t.dtype == torch.float32
-                       and t.is_contiguous() for t in (param, first, second)):
-                raise ValueError(f"Expected contiguous FP32 {name} and matching Adam moments")
-            groups[i] = AdamGroup(*map(pointer, (param, first, second)), group["lr"], *group["betas"], group["eps"])
+            fmt = moment_format(param, first, second)
+            if name != "shs_rest" and (fmt >= 2 or param.dtype != torch.float32):
+                raise ValueError(f"Unsupported compressed Adam layout for {name}")
+            if name == "shs_dc" and fmt != 0:
+                raise ValueError("SH DC uses FP32 Adam moments")
+            seed = rounding_seed(state, name, group.get("rounding_stream", "group")) if fmt or param.dtype == torch.bfloat16 else 0
+            groups[i] = AdamGroup(*map(pointer, (param, first, second)), group["lr"], *group["betas"], group["eps"],
+                                  fmt, param.dtype == torch.bfloat16, seed)
             if param.numel():
                 written.extend((param, first, second))
         return groups, written
 
-    def _step_colors(self, ids, dirs, gate, params, grad, degree):
-        groups, written = self._bind(self.colors, params, (True, True))
+    def _step_colors(self, ids, dirs, gate, params, grad, degree, binding=None):
+        groups, written = binding if binding is not None else self._bind(self.colors, params, (True, True))
+        direction_enabled = self.sh_direction_grad and degree>0 and dirs.requires_grad
+        direction = torch.empty_like(dirs) if direction_enabled else None
         if len(ids):
             grad = grad.contiguous()
             with torch.cuda.device(ids.device):
-                kernel = library("cluster_preprocess", gpu_cc(ids.device)).colors_adam
-                buffers = (P * 4)(*map(pointer, (ids, dirs, gate, grad)))
+                kernel = library("cluster_preprocess", gpu_cc(ids.device)).colors_adam_ex
+                buffers = (P * 5)(*map(pointer, (ids, dirs, gate, grad, direction)))
                 check_launch(kernel(buffers, groups, len(ids), degree, 1 + params[1].shape[1],
                                     len(dirs) if dirs.ndim == 3 else 1,
-                                    torch.cuda.current_stream().cuda_stream))
+                                    torch.cuda.current_stream().cuda_stream, direction_enabled, self.selective_adam))
             torch.autograd.graph.increment_version(written)
+        return direction
 
-    def _step_geometry(self, saved_tensors, spec, moment_state, upstream, d_opacity, d_scale):
+    def _geometry_binding(self, saved_tensors, spec, moment_state, upstream, d_opacity, d_scale, *, pending_direction=False):
+        params = saved_tensors[12:]
+        comp = saved_tensors[11]
+        projected_grad = pending_direction or any(g is not None for g in upstream) or (comp is not None and d_opacity is not None)
+        active = (projected_grad, projected_grad or d_scale is not None, projected_grad, d_opacity is not None)
+        return self._bind(self.geometry, params, active)
+
+    def _step_geometry(self, saved_tensors, spec, moment_state, upstream, d_opacity, d_scale, binding=None):
         ids, alpha, length, *saved = saved_tensors
         inputs, (radii, conic, comp), params = saved[:6], saved[6:9], saved[9:]
         projected_grad = any(g is not None for g in upstream) or (comp is not None and d_opacity is not None)
         active = (projected_grad, projected_grad or d_scale is not None, projected_grad, d_opacity is not None)
-        groups, written = self._bind(self.geometry, params, active)
+        groups, written = binding if binding is not None else self._bind(self.geometry, params, active)
         d_opacity = d_opacity.contiguous() if d_opacity is not None else None
         d_scale = d_scale.contiguous() if d_scale is not None else None
         step = ProjectionStep(groups, *map(pointer, (ids, alpha, length, None, d_opacity, d_scale)), projected_grad)
+        step.selective = self.selective_adam
+        if self.recompute_geometry:
+            step.raw = (P * 4)(*map(pointer, params))
+            step.recompute = True
         stats = _position_stats(inputs[0], moment_state, len(inputs[3])) if projected_grad else ()
         outputs = (radii, None, None, conic, None, None, None, comp, None, None)
         _run(inputs, outputs, [g.contiguous() if g is not None else None for g in upstream],
@@ -104,19 +146,40 @@ class BackwardAdam:
 class _ProjectAdam(torch.autograd.Function):
     @staticmethod
     def forward(ctx, ids, means, log_scales, quats, logits, view, K, center, spec, compensate, adam,
-                chained_isect, tile_size, sort):
+                chained_isect, tile_size, sort, isect_sort, opacity_aware_radius=False, omit_keys=False):
         ctx.set_materialize_grads(False)
         raw = means, log_scales, quats, logits
-        (pos, scales, rot, alpha), length = _gather_geometry(ids, raw)
+        if adam.fused_gather:
+            if not all(t.is_contiguous() for t in raw):
+                raise ValueError("Fused projection gathering requires contiguous raw Gaussian parameters")
+            scales = log_scales.new_empty((len(ids),3))
+            if adam.recompute_geometry:
+                # Only activated scales are consumed by the renderer. The other
+                # activated rows are recomputed from the saved raw parameters.
+                pos = scales
+                rot, alpha, length = (means.new_empty(0) for _ in range(3))
+            else:
+                pos, rot, alpha = (t.new_empty((len(ids), *t.shape[1:])) for t in (means, quats, logits))
+                length = pos.new_empty(len(ids))
+        else:
+            (pos, scales, rot, alpha), length = _gather_geometry(ids, raw)
         inputs = pos, scales, rot, view, K, center
         outputs = _outputs(pos, spec[-1], compensate, len(view))
         opacity = pos.new_empty((len(view), len(ids)))
         if chained_isect is None:
             step = ProjectionStep(ids=pointer(ids), alpha=pointer(alpha), opacity=pointer(opacity))
-            _run(inputs, outputs, (), (), (), spec, False, step, sort=sort)
+            if adam.fused_gather:
+                step.length = pointer(length)
+                step.raw = (P * 4)(*map(pointer, raw))
+                step.recompute = adam.recompute_geometry
+            _run(inputs, outputs, (), (), (), spec, False, step, sort=sort, opacity_aware_radius=opacity_aware_radius)
             intersections = ()
         else:
-            intersections = project_encode(inputs, outputs, spec, chained_isect, tile_size, alpha, opacity, sort=sort)
+            intersections = project_encode(inputs, outputs, spec, chained_isect, tile_size, alpha, opacity,
+                                           sort=sort, isect_sort=isect_sort,
+                                           raw=raw if adam.fused_gather else None, ids=ids, lengths=length,
+                                           recompute=adam.recompute_geometry, fuse_count=adam.fuse_tile_count,
+                                           opacity_aware_radius=opacity_aware_radius, omit_keys=omit_keys)
         ctx.spec, ctx.adam = spec, adam
         radii, xy, _, conic, _, _, _, comp = outputs[:8]
         ctx.save_for_backward(ids, alpha, length, *inputs, radii, conic, comp, *raw)
@@ -132,21 +195,22 @@ class _ProjectAdam(torch.autograd.Function):
 
 def project_adam(pre, ids, means, scales, rotations, opacities, adam, *, eps, radius_clip,
                  compensate=False, planes=False, normals=False, legacy=False, isect_tile_size=None,
-                 chained_isect=None, sort_direction=None, sort_keys=None):
+                 chained_isect=None, sort_direction=None, sort_keys=None, isect_sort="pairs", opacity_aware_radius=False):
     """Gather raw rows, project and return the opacity consumed by tile encoding and blending."""
     if pre[0].shape[:1] != (1,):
         raise ValueError("Use lite_raster.multi.project_adam for a batch of cameras")
     full, plane, normal, opacity, scales_out, *tail = project_adam_batch(
         pre, ids, means, scales, rotations, opacities, adam, eps=eps, radius_clip=radius_clip,
         compensate=compensate, planes=planes, normals=normals, legacy=legacy,
-        isect_tile_size=isect_tile_size, chained_isect=chained_isect, sort_direction=sort_direction, sort_keys=sort_keys)
-    return (full, plane[0] if plane is not None else None, normal[0] if normal is not None else None,
-            opacity[0], scales_out, *tail)
+        isect_tile_size=isect_tile_size, chained_isect=chained_isect, sort_direction=sort_direction,
+        sort_keys=sort_keys, isect_sort=isect_sort, opacity_aware_radius=opacity_aware_radius)
+    return (full, plane.squeeze(0) if plane is not None else None, normal.squeeze(0) if normal is not None else None,
+            opacity.squeeze(0), scales_out, *tail)
 
 
 def project_adam_batch(pre, ids, means, scales, rotations, opacities, adam, *, eps, radius_clip,
                        compensate=False, planes=False, normals=False, legacy=False, isect_tile_size=None,
-                       chained_isect=None, sort_direction=None, sort_keys=None):
+                       chained_isect=None, sort_direction=None, sort_keys=None, isect_sort="pairs", opacity_aware_radius=False):
     _check_rows(ids, means)
     view, K, (w, h), center = pre
     n = len(means)
@@ -166,7 +230,8 @@ def project_adam_batch(pre, ids, means, scales, rotations, opacities, adam, *, e
     tile_size = 16 if isect_tile_size is None else isect_tile_size
     sort = _sort_buffers(sort_direction, sort_keys, means, b, len(ids))
     result = _ProjectAdam.apply(ids, *inputs[:4], *(t.detach().contiguous() for t in inputs[4:]),
-                                (w, h, eps, radius_clip, mode), compensate, adam, chained_isect, tile_size, sort)
+                                (w, h, eps, radius_clip, mode), compensate, adam, chained_isect, tile_size, sort, isect_sort,
+                                opacity_aware_radius)
     if chained_isect is not None:
         return result[:8], *result[8:12], result[12:]
     return result[:8], *result[8:]

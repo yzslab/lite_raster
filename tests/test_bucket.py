@@ -1,0 +1,155 @@
+"""Bucket boundaries, paired RGB arithmetic and all non-hard output adjoints."""
+import unittest
+
+import torch
+
+import lite_raster as single
+from lite_raster import Mode, multi
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+class BucketReplay(unittest.TestCase):
+    def test_reference_alpha_cap_rgb_and_maps(self):
+        for b in (1,4):
+            for flags in (Mode.ALPHA, Mode.ALPHA | Mode.EXPECTED):
+                d = "cuda"
+                xy = torch.full((b,1,2),.5,device=d)
+                conic = torch.tensor([1.,0.,1.],device=d).repeat(b,1,1)
+                opacity = torch.ones(b,1,device=d,requires_grad=True)
+                color = torch.full((b,1,3),.75,device=d,requires_grad=True)
+                depth = torch.full((b,1),2.,device=d)
+                bg = torch.full((b,3),.25,device=d)
+                K = torch.eye(3,device=d).repeat(b,1,1)
+                offsets = torch.arange(b,device=d,dtype=torch.int32).reshape(b,1,1)
+                ids = torch.arange(b,device=d,dtype=torch.int32)
+                api = single if b == 1 else multi
+                def layout(t):
+                    return t.squeeze(0) if b == 1 else t
+                out = api.rasterize(layout(xy),layout(conic),layout(opacity),layout(color),layout(depth),None,None,
+                                    layout(bg),layout(K),layout(offsets),ids,(1,1),flags,
+                                    backward_impl="bucket",bucket_alpha_cap=.99)
+                torch.testing.assert_close(out.alpha,torch.full_like(out.alpha,.99))
+                torch.testing.assert_close(out.render,torch.full_like(out.render,.745))
+                adjoint = out.render.sum()+out.alpha.sum()
+                if flags & Mode.EXPECTED:
+                    torch.testing.assert_close(out.exp_depth,torch.full_like(out.exp_depth,2.))
+                    adjoint += out.exp_depth.sum()
+                grad_opacity,grad_color = torch.autograd.grad(adjoint,(opacity,color))
+                torch.testing.assert_close(grad_opacity,torch.zeros_like(grad_opacity))
+                torch.testing.assert_close(grad_color,torch.full_like(grad_color,.99))
+
+    def scene(self, b, channels, n=193):
+        torch.manual_seed(123)
+        device = "cuda"
+        xy = torch.randn(b, n, 2, device=device) * 7 + 12
+        conic = torch.rand(b, n, 3, device=device) * .025
+        conic[..., 0] += .025
+        conic[..., 2] += .025
+        conic[..., 1] *= .3
+        opacity = torch.rand(b, n, device=device) * .09 + .008
+        color = torch.randn(b, n, channels, device=device) * .2 + .5
+        z = torch.rand(b, n, device=device) * 2 + 1
+        plane = torch.rand(b, n, 3, device=device) * .02
+        plane[..., 2] += z
+        normal = torch.nn.functional.normalize(torch.randn(b, n, 3, device=device), dim=-1)
+        bg = torch.rand(b, channels, device=device)
+        K = torch.tensor([[55., 0., 10.], [0., 57., 10.], [0., 0., 1.]], device=device).repeat(b, 1, 1)
+        K[:, 0, 0] += 3 * torch.arange(b, device=device)
+        # Empty, unaligned, full and multiple-bucket tile ranges in each camera.
+        offsets, ids = [], []
+        for camera in range(b):
+            for count in (min(n, 17), 0, min(n, 129), n):
+                offsets.append(len(ids))
+                ids.extend(range(camera*n, camera*n+count))
+        offsets = torch.tensor(offsets, device=device, dtype=torch.int32).reshape(b, 2, 2)
+        ids = torch.tensor(ids, device=device, dtype=torch.int32)
+        inputs = xy, conic, opacity, color, z, plane, normal, bg
+        if b == 1:
+            inputs = tuple(t[0] for t in inputs)
+            K, offsets = K[0], offsets[0]
+        return inputs, K, offsets, ids
+
+    def render(self, b, scene, flags, implementation, *, sparse=False, half=False, candidate=False):
+        inputs, K, offsets, ids = scene
+        inputs = tuple(t.clone().requires_grad_() for t in inputs)
+        xy = inputs[0]
+        xy.lite_absgrad = True
+        xy.compute_position_moments = not candidate
+        if candidate:
+            xy.auxiliary_absgrad_candidates = torch.arange(xy.shape[-2], device=xy.device) % 2 == 0
+        api = single if b == 1 else multi
+        out = api.rasterize(*inputs, K, offsets, ids, (19, 21), flags,
+                            backward_impl=implementation, bucket_half2=half, bucket_half_cache=half,
+                            compute_max_transmittance=not candidate, compute_blend_weight=not candidate)
+        images = [out.render] if sparse else [t for t in out[:-1] if t is not None]
+        if sparse and out.exp_depth is not None:
+            images.append(out.exp_depth)
+        torch.manual_seed(1)
+        grads = torch.autograd.grad(images, inputs, [torch.randn_like(t)*.01 for t in images], allow_unused=True)
+        stats = (xy.absgrad,) if candidate else (xy.absgrad, xy.position_moments, xy.max_transmittance, xy.blend_weight)
+        return out, grads, stats
+
+    def test_non_hard_maps_and_statistics(self):
+        maps = Mode.ALPHA | Mode.INVERSE | Mode.EXPECTED | Mode.MEDIAN | Mode.NORMAL | Mode.HIT
+        for b in (1, 4):
+            for channels, flags, sparse in ((3, maps | Mode.RADE, False),
+                                             (3, maps, True),
+                                             (9, Mode.ALPHA | Mode.NORMAL | Mode.RAW_NORMAL, False),
+                                             (0, maps, False),
+                                             (3, Mode.ALPHA | Mode.HIT, False)):
+                with self.subTest(b=b, channels=channels, flags=flags):
+                    scene = self.scene(b, channels)
+                    reference = self.render(b, scene, flags, "chunk", sparse=sparse)
+                    result = self.render(b, scene, flags, "bucket", sparse=sparse)
+                    for ref, actual in zip(reference, result):
+                        for a, c in zip(ref, actual):
+                            if a is not None:
+                                torch.testing.assert_close(a, c, rtol=4e-4, atol=2e-5)
+
+    def test_half_and_candidate(self):
+        for b in (1, 4):
+            scene = self.scene(b, 3)
+            flags = Mode.ALPHA | Mode.HIT
+            ref = self.render(b, scene, flags, "chunk", candidate=True, sparse=True)
+            actual = self.render(b, scene, flags, "bucket", candidate=True, sparse=True)
+            torch.testing.assert_close(ref[2][0], actual[2][0], rtol=4e-4, atol=2e-5)
+            full = self.render(b, scene, flags, "chunk")
+            half = self.render(b, scene, flags, "bucket", half=True)
+            for a, c in zip(full[0][:-1], half[0][:-1]):
+                if a is not None:
+                    torch.testing.assert_close(a, c, rtol=.02, atol=.004)
+            for group in half[1:]:
+                for t in group:
+                    if t is not None:
+                        self.assertTrue(torch.isfinite(t).all())
+            self.assertLessEqual(half[2][-2].amax().item(), 1.0)
+
+    def test_empty_and_hard_fallback(self):
+        for b in (1, 4):
+            for n, flags in ((0, Mode.ALPHA | Mode.HIT), (13, Mode.HARD | Mode.HARD_DEPTH | Mode.HARD_ALPHA)):
+                scene = self.scene(b, 3, n)
+                ref = self.render(b, scene, flags, "chunk")
+                result = self.render(b, scene, flags, "bucket")
+                for reference, actual in zip(ref, result):
+                    for a, c in zip(reference, actual):
+                        if a is not None:
+                            torch.testing.assert_close(a, c, rtol=4e-4, atol=2e-5)
+
+    def test_wide_features_repeated_backward(self):
+        scene = self.scene(1,513,129)
+        inputs,K,offsets,ids = scene
+        flags = Mode.EXPECTED | Mode.NORMAL | Mode.RAW_NORMAL
+        def run(implementation):
+            tensors=tuple(t.clone().requires_grad_() for t in inputs)
+            out=single.rasterize(*tensors,K,offsets,ids,(19,21),flags,backward_impl=implementation,flat_gradients=True)
+            images=(out.render,out.exp_depth,out.normal)
+            results=[]
+            for seed in (51,52):
+                torch.manual_seed(seed)
+                results.append(torch.autograd.grad(images,tensors,[torch.randn_like(t)*.001 for t in images],
+                                                   retain_graph=True,allow_unused=True))
+            return results
+        for ref,actual in zip(run("chunk"),run("bucket")):
+            for a,c in zip(ref,actual):
+                if a is not None:
+                    torch.testing.assert_close(a,c,rtol=4e-4,atol=2e-5)

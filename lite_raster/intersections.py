@@ -59,7 +59,7 @@ def _check_sort_keys(keys, reference, b, n):
         raise ValueError("Expected contiguous int32 sort_keys [B,N] on the projection device")
 
 
-def _encode(pre, projection, opacity, tile_size, precise, sort_keys):
+def _encode(pre, projection, opacity, tile_size, precise, sort_keys, isect_sort):
     radii, xy, z, conics = projection[:4]
     if radii.ndim != 2:
         raise ValueError("Expected radii [B,N]")
@@ -80,6 +80,11 @@ def _encode(pre, projection, opacity, tile_size, precise, sort_keys):
         _check_sort_keys(sort_keys, radii, b, n)
     inputs = [t.contiguous() for t in (xy, radii, z)]
     conics = conics.contiguous() if precise else None
+    if isect_sort != "pairs":
+        from ._chained import _extension, sort_option
+        return _extension(gpu_cc(radii.device)).binning(inputs[1], inputs[0], inputs[2], conics,
+                                                        opacity if precise else None, sort_keys,
+                                                        *pre[2], tile_size, sort_option(isect_sort))
     with torch.cuda.device(radii.device):
         counts = torch.empty_like(radii, memory_format=torch.contiguous_format)
         keys, ids = _buffers(counts, 0)
@@ -100,11 +105,13 @@ def _encode(pre, projection, opacity, tile_size, precise, sort_keys):
         return _sorted_list(counts, keys, ids, grid)
 
 
-def isect_encode_precise(preprocessed_camera, projection_results, opacities, tile_size=16, *, sort_keys=None):
+def isect_encode_precise(preprocessed_camera, projection_results, opacities, tile_size=16, *, sort_keys=None,
+                         isect_sort="pairs"):
     """Encode ellipse–tile intersections using effective opacity and optional projection sort_keys."""
-    return _encode(preprocessed_camera, projection_results, opacities, tile_size, True, sort_keys)
+    return _encode(preprocessed_camera, projection_results, opacities, tile_size, True, sort_keys, isect_sort)
 
 
-def isect_encode(preprocessed_camera, projection_results, opacities=None, tile_size=16, *, sort_keys=None):
+def isect_encode(preprocessed_camera, projection_results, opacities=None, tile_size=16, *, sort_keys=None,
+                 isect_sort="pairs"):
     """Encode radius bounding boxes using center depth or optional projection sort_keys."""
-    return _encode(preprocessed_camera, projection_results, None, tile_size, False, sort_keys)
+    return _encode(preprocessed_camera, projection_results, None, tile_size, False, sort_keys, isect_sort)

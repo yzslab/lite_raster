@@ -5,6 +5,7 @@ from typing import NamedTuple
 import torch
 
 from ._batch import broadcast, check_batch
+from . import _bucket
 from ._toolchain import CHUNK_BLEND_WEIGHT, CHUNK_MAX_TRANSMITTANCE
 from .backend import Args, P, check_launch, gpu_cc, library, pointer
 
@@ -45,12 +46,13 @@ class RasterResult(NamedTuple):
 
 def _run(inputs, outputs, cache, spec, upstream=(), grads=(), absolute=None, moments=None, candidates=None,
          max_transmittance=None, blend_weight=None):
-    width, height, flags, backward_impl = spec
+    width, height, flags, backward_impl, *extra = spec
+    bucket_options = extra[0] if extra else _bucket.BucketOptions()
     xy, colors = inputs[0], inputs[3]
     args = Args(
         (P * 11)(*map(pointer, inputs)),
         (P * 9)(*map(pointer, outputs)),
-        (P * 7)(*map(pointer, cache)),
+        (P * 7)(*map(pointer, cache[:7])),
         (P * 9)(*map(pointer, upstream)),
         (P * 8)(*map(pointer, grads)),
         pointer(absolute),
@@ -64,13 +66,16 @@ def _run(inputs, outputs, cache, spec, upstream=(), grads=(), absolute=None, mom
         xy.shape[0] if xy.ndim == 3 else 1,
     )
     with torch.cuda.device(xy.device):
-        source = _BACKWARD_SOURCES[backward_impl] if grads else "raster"
-        channels = 0 if source == "chunk_backward" and upstream[0] is None else colors.shape[-1]
         flags = int(flags) & _ALL_FLAGS
         if max_transmittance is not None:
             flags |= CHUNK_MAX_TRANSMITTANCE
         if blend_weight is not None:
             flags |= CHUNK_BLEND_WEIGHT
+        if backward_impl == "bucket":
+            _bucket.launch(args, xy, colors.shape[-1], flags, cache[7:], bucket_options, bool(grads))
+            return
+        source = _BACKWARD_SOURCES[backward_impl] if grads else "raster"
+        channels = 0 if source == "chunk_backward" and upstream[0] is None else colors.shape[-1]
         lib = library(source, gpu_cc(xy.device), channels, flags)
         check_launch(
             lib.launch(ct.byref(args), torch.cuda.current_stream().cuda_stream, bool(grads))
@@ -80,8 +85,10 @@ def _run(inputs, outputs, cache, spec, upstream=(), grads=(), absolute=None, mom
 class _Raster(torch.autograd.Function):
     @staticmethod
     def forward(ctx, xy, conic, opacity, colors, z, plane, normals, bg, K, offsets, ids, spec):
-        w, h, f, _ = spec
-        ctx.spec = spec
+        w, h, f, impl, *extra = spec
+        bucket_options = extra[0] if extra else _bucket.BucketOptions()
+        flat_gradients = extra[1] if len(extra)>1 else False
+        ctx.spec = (w, h, f, impl, bucket_options._replace(packed=None), flat_gradients)
         inputs = (xy, conic, opacity, colors, z, plane, normals, bg, K, offsets, ids)
 
         def image(channels, enabled=True, dtype=None):
@@ -110,18 +117,21 @@ class _Raster(torch.autograd.Function):
             image(1, hard),
             torch.zeros(xy.shape[:-1], device=xy.device, dtype=torch.bool) if f & Mode.HIT else None,
         )
+        hit = cache[-1]
+        if impl == "bucket":
+            cache += _bucket.allocate(xy, ids, w, h, f, colors.shape[-1], bucket_options)
         _run(inputs, outputs, cache, spec)
         ctx.save_for_backward(*inputs, *outputs, *cache)
-        if cache[-1] is not None:
-            ctx.mark_non_differentiable(cache[-1])
+        if hit is not None:
+            ctx.mark_non_differentiable(hit)
         ctx.set_materialize_grads(False)
-        return (*outputs, cache[-1])
+        return (*outputs, hit)
 
     @staticmethod
     def backward(ctx, *out_grads):
         saved = ctx.saved_tensors
         inputs, outputs, cache = saved[:11], saved[11:20], saved[20:]
-        width, height, flags, impl = ctx.spec
+        width, height, flags, impl, bucket_options, flat_gradients = ctx.spec
         xy = inputs[0]
         candidates = getattr(xy, "auxiliary_absgrad_candidates", None)
         collect_moments = getattr(xy, "compute_position_moments", False)
@@ -138,14 +148,21 @@ class _Raster(torch.autograd.Function):
             candidates = candidates.contiguous()
         abs_only = (candidates is not None and not collect_moments and impl != "pixel"
                     and inputs[3].shape[-1] == 3)
-        if (collect_max_t or collect_weight) and (impl != "chunk" or abs_only):
-            raise ValueError("Blend statistics require full chunk backward")
-        if abs_only:
+        if (collect_max_t or collect_weight) and (impl not in ("chunk", "bucket") or abs_only):
+            raise ValueError("Blend statistics require full chunk or bucket backward")
+        if abs_only and impl != "bucket":
             impl = "warp"
         grads = [None] * 8
         if not abs_only:
-            for i, tensor in enumerate(inputs[:8]):
-                if tensor is not None and (i != 7 or ctx.needs_input_grad[7]):
+            active_inputs = [(i, tensor) for i, tensor in enumerate(inputs[:8])
+                             if tensor is not None and (i != 7 or ctx.needs_input_grad[7])]
+            if flat_gradients:
+                sizes = [tensor.numel() for _, tensor in active_inputs]
+                storage = xy.new_zeros(sum(sizes))
+                for (i,tensor), segment in zip(active_inputs, storage.split(sizes)):
+                    grads[i] = segment.view_as(tensor)
+            else:
+                for i,tensor in active_inputs:
                     grads[i] = torch.zeros_like(tensor)
         if impl == "chunk":
             upstream = [g.contiguous() if g is not None else None for g in out_grads[:-1]]
@@ -160,7 +177,7 @@ class _Raster(torch.autograd.Function):
             if active & Mode.NORMAL:
                 active |= flags & Mode.RAW_NORMAL
             flags = active
-        elif abs_only and out_grads[0] is not None and all(g is None for g in out_grads[1:]):
+        elif impl != "bucket" and abs_only and out_grads[0] is not None and all(g is None for g in out_grads[1:]):
             flags = Mode(0)
             upstream = [out_grads[0].contiguous()]
         else:
@@ -175,7 +192,7 @@ class _Raster(torch.autograd.Function):
         moments = xy.new_zeros((*xy.shape[:-1], 6)) if collect_moments else None
         max_t = xy.new_zeros(xy.shape[:-1]) if collect_max_t else None
         weight = xy.new_zeros(xy.shape[:-1]) if collect_weight else None
-        _run(inputs, outputs, cache, (width, height, flags, impl), upstream, grads, absolute, moments,
+        _run(inputs, outputs, cache, (width, height, flags, impl, bucket_options), upstream, grads, absolute, moments,
              candidates if abs_only else None, max_t, weight)
         if max_t is not None:
             previous = getattr(xy, "max_transmittance", None)
@@ -198,6 +215,8 @@ class _Raster(torch.autograd.Function):
 def rasterize(
     xy, conics, opacity, colors, z, planes, normals, background, K, offsets, ids, size, flags,
     *, backward_impl="warp", compute_max_transmittance=False, compute_blend_weight=False,
+    bucket_size=128, bucket_half2=False, bucket_half_cache=False, bucket_lpt=True, bucket_packed=None,
+    flat_gradients=False, bucket_alpha_cap=.999,
 ) -> RasterResult:
     """Single pinhole view, 16-pixel tiles, float32.
 
@@ -207,9 +226,12 @@ def rasterize(
     backward_impl selects the pixel reference, warp reduction (default), or
     "chunk" for chunk-scheduled gradients of all image outputs with optional
     AbsGrad and position moments. Candidate-only AbsGrad uses its dedicated
-    warp kernel. All three share the forward pass.
+    warp kernel. These three share the forward pass. "bucket" uses paired
+    checkpoint forward and backward kernels for non-hard outputs, with an
+    optional Half2 alpha calculation and compressed cache for RGB/alpha.
+    Requests containing hard maps use the established chunk implementation.
 
-    Full chunk backward can attach either or both blend statistics to xy.
+    Full chunk or bucket backward can attach either or both blend statistics to xy.
     Set the corresponding keyword or set xy.compute_max_transmittance and
     xy.compute_blend_weight before backward. The [N] outputs xy.max_transmittance
     and xy.blend_weight are the max pre-blend T and sum of alpha * T over
@@ -218,21 +240,31 @@ def rasterize(
     using the same xy to collect statistics for a new batch.
     """
     return _rasterize(xy, conics, opacity, colors, z, planes, normals, background, K, offsets, ids, size, flags,
-                      backward_impl, compute_max_transmittance, compute_blend_weight, batched=False)
+                      backward_impl, compute_max_transmittance, compute_blend_weight, batched=False,
+                      bucket_options=_bucket.BucketOptions(bucket_size, bucket_half2, bucket_half_cache, bucket_lpt, bucket_packed, bucket_alpha_cap),
+                      flat_gradients=flat_gradients)
 
 
 def rasterize_batch(xy, conics, opacity, colors, z, planes, normals, background, K, offsets, ids, size, flags,
-                    *, backward_impl="warp", compute_max_transmittance=False, compute_blend_weight=False):
+                    *, backward_impl="warp", compute_max_transmittance=False, compute_blend_weight=False,
+                    bucket_size=128, bucket_half2=False, bucket_half_cache=False, bucket_lpt=True, bucket_packed=None,
+                    flat_gradients=False, bucket_alpha_cap=.999):
     """Rasterize [B,N,2] projected centers into contiguous [B,C,H,W] images."""
     return _rasterize(xy, conics, opacity, colors, z, planes, normals, background, K, offsets, ids, size, flags,
-                      backward_impl, compute_max_transmittance, compute_blend_weight, batched=True)
+                      backward_impl, compute_max_transmittance, compute_blend_weight, batched=True,
+                      bucket_options=_bucket.BucketOptions(bucket_size, bucket_half2, bucket_half_cache, bucket_lpt, bucket_packed, bucket_alpha_cap),
+                      flat_gradients=flat_gradients)
 
 
 def _rasterize(xy, conics, opacity, colors, z, planes, normals, background, K, offsets, ids, size, flags,
-               backward_impl, compute_max_transmittance, compute_blend_weight, batched):
+               backward_impl, compute_max_transmittance, compute_blend_weight, batched, bucket_options, flat_gradients):
     w, h = size
-    if backward_impl not in _BACKWARD_SOURCES:
-        raise ValueError("backward_impl must be 'pixel', 'warp' or 'chunk'")
+    if backward_impl == "bucket":
+        bucket_options.validate()
+        if flags & (Mode.HARD | Mode.HARD_DEPTH | Mode.HARD_ALPHA):
+            backward_impl = "chunk"
+    elif backward_impl not in _BACKWARD_SOURCES:
+        raise ValueError("backward_impl must be 'pixel', 'warp', 'chunk' or 'bucket'")
     if (xy.ndim != (3 if batched else 2) or xy.shape[-1] != 2 or not xy.is_cuda
             or xy.dtype != torch.float32 or not xy.is_contiguous()):
         raise ValueError("Expected contiguous FP32 CUDA xy with shape [N,2] or [B,N,2] for the selected entry")
@@ -241,8 +273,8 @@ def _rasterize(xy, conics, opacity, colors, z, planes, normals, background, K, o
     check_batch(b, n)
     if w <= 0 or h <= 0 or int(flags) & ~_ALL_FLAGS:
         raise ValueError("Invalid image size or output flags")
-    if backward_impl != "chunk" and (compute_max_transmittance or compute_blend_weight):
-        raise ValueError("Blend statistics require full chunk backward")
+    if backward_impl not in ("chunk", "bucket") and (compute_max_transmittance or compute_blend_weight):
+        raise ValueError("Blend statistics require full chunk or bucket backward")
     spec_flags = int(flags)
     if compute_max_transmittance:
         spec_flags |= CHUNK_MAX_TRANSMITTANCE
@@ -292,6 +324,6 @@ def _rasterize(xy, conics, opacity, colors, z, planes, normals, background, K, o
         feature(K, (3, 3)),
         offsets.contiguous(),
         ids.contiguous(),
-        (w, h, spec_flags, backward_impl),
+        (w, h, spec_flags, backward_impl, bucket_options, flat_gradients),
     )
     return RasterResult(*result)
