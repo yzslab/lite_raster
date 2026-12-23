@@ -38,19 +38,33 @@ __device__ int enumerate(TilePairs p, int i, float2 xy, int radius, const float 
     return (x1-x0)*(y1-y0);
 }
 
-template<bool Precise>
+template<bool Precise, bool UseSortKeys>
 __global__ void intersections(int n, TilePairs pairs, const float2 *means, const int *radii,
                               const float *depths, const float *conics, const int64_t *ends) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     if (ends) {
         if (pairs.counts[i] == 0) return;
-        OrderedWriter writer{pairs, i, __float_as_uint(depths[i]),
+        uint32_t depth;
+        if constexpr (UseSortKeys) depth = pairs.sort_keys[i];
+        else depth = __float_as_uint(depths[i]);
+        OrderedWriter writer{pairs, i, depth,
                              (i / pairs.points_per_camera) * pairs.width * pairs.height, i ? static_cast<int>(ends[i-1]) : 0};
         enumerate<Precise>(pairs, i, means[i], radii[i], conics, writer);
     } else {
         CountSpans counter;
         pairs.counts[i] = radii[i] > 0 ? enumerate<Precise>(pairs, i, means[i], radii[i], conics, counter) : 0;
+    }
+}
+
+template<bool Precise>
+void launch_intersections(int n, TilePairs pairs, const float2 *means, const int *radii,
+                          const float *depths, const float *conics, const int64_t *ends, cudaStream_t stream) {
+    const int blocks = (n-1)/256+1;
+    if (ends && pairs.sort_keys) {
+        intersections<Precise, true><<<blocks,256,0,stream>>>(n,pairs,means,radii,depths,conics,ends);
+    } else {
+        intersections<Precise, false><<<blocks,256,0,stream>>>(n,pairs,means,radii,depths,conics,ends);
     }
 }
 
@@ -70,9 +84,8 @@ __global__ void tile_offsets(const int64_t *keys, int n, int *offsets, int tiles
 extern "C" int intersect_tiles(const lite_raster::TilePairs *p, int n, const float2 *means, const int *radii,
                                const float *depths, const float *conics, const int64_t *ends, cudaStream_t stream) {
     if (!n) return cudaSuccess;
-    int blocks = (n-1)/256+1;
-    if (conics) intersections<true><<<blocks,256,0,stream>>>(n,*p,means,radii,depths,conics,ends);
-    else intersections<false><<<blocks,256,0,stream>>>(n,*p,means,radii,depths,conics,ends);
+    if (conics) launch_intersections<true>(n,*p,means,radii,depths,conics,ends,stream);
+    else launch_intersections<false>(n,*p,means,radii,depths,conics,ends,stream);
     return cudaGetLastError();
 }
 

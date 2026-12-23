@@ -47,7 +47,7 @@ def _extension(cc):
     return module
 
 
-def project_encode(inputs, outputs, spec, kind, tile, alpha, adam_opacity=None):
+def project_encode(inputs, outputs, spec, kind, tile, alpha, adam_opacity=None, *, sort=(None, None)):
     if kind not in ("precise", "bbox"):
         raise ValueError("chained_isect must be 'precise' or 'bbox'")
     if kind == "precise" and adam_opacity is None:
@@ -56,4 +56,4 @@ def project_encode(inputs, outputs, spec, kind, tile, alpha, adam_opacity=None):
         alpha = _opacity(alpha, inputs[0], len(inputs[0]), len(inputs[3]))
     module = _extension(gpu_cc(inputs[0].device))
     launch = module.precise if kind == "precise" else module.bbox
-    return launch(inputs, outputs, alpha, adam_opacity, *spec, tile)
+    return launch(inputs, outputs, alpha, adam_opacity, *sort, *spec, tile)

@@ -107,7 +107,7 @@ __device__ void update_geometry(const lite_raster::ProjectionArgs &a, const lite
     }
 }
 
-template<int Mode, bool Back, class Step>
+template<int Mode, bool Back, bool WriteSortKeys, class Step>
 __device__ __forceinline__ void project_view(lite_raster::ProjectionArgs a, Step step, int i,
                                              V &sum_m, V &sum_s, Q &sum_q, float opacity_comp_grad = 0.f) {
     constexpr bool fused = !std::is_same_v<Step, NoStep>;
@@ -159,6 +159,13 @@ __device__ __forceinline__ void project_view(lite_raster::ProjectionArgs a, Step
         float *pos = static_cast<float *>(a.out[XY]) + 2*i;
         pos[0] = xy.x; pos[1] = xy.y;
         static_cast<float *>(a.out[Z])[i] = m.z;
+        if constexpr (WriteSortKeys) {
+            float sort_z = fmaf(a.sort_direction[0], m.x, fmaf(a.sort_direction[1], m.y, m.z));
+            if (isnan(sort_z)) sort_z = m.z;
+            // Map signed FP32 to ascending unsigned order, with one representation for zero.
+            const uint32_t bits = __float_as_uint(sort_z == 0.f ? 0.f : sort_z);
+            a.sort_keys[i] = bits ^ ((0u - (bits >> 31)) | 0x80000000u);
+        }
         put3(out3(a.out[Conic], i), V(inv[0][0], inv[0][1], inv[1][1]));
         put3(out3(a.out[Direction], i), dir);
         if (a.out[Compensation]) static_cast<float *>(a.out[Compensation])[i] = compensation;
@@ -261,12 +268,17 @@ __device__ __forceinline__ void project_view(lite_raster::ProjectionArgs a, Step
     }
 }
 
+template<bool WriteSortKeys>
 __device__ __forceinline__ lite_raster::ProjectionArgs camera_args(lite_raster::ProjectionArgs a, int camera) {
     if (camera == 0) return a;
     const int64_t base = int64_t(camera) * a.n;
     a.view += 16 * camera;
     a.K += 9 * camera;
     a.center += 3 * camera;
+    if constexpr (WriteSortKeys) {
+        a.sort_direction += 2 * camera;
+        a.sort_keys += base;
+    }
     if (a.gv) a.gv += 16 * camera;
     constexpr int widths[] = {1, 2, 1, 3, 3, 3, 1, 1, 3, 3};
     #pragma unroll
@@ -280,7 +292,7 @@ __device__ __forceinline__ lite_raster::ProjectionArgs camera_args(lite_raster::
     return a;
 }
 
-template<int Mode, bool Back, class Step>
+template<int Mode, bool Back, bool WriteSortKeys, class Step>
 __global__ void project(lite_raster::ProjectionArgs a, Step step) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= a.n) return;
@@ -289,11 +301,11 @@ __global__ void project(lite_raster::ProjectionArgs a, Step step) {
     constexpr bool fused = !std::is_same_v<Step, NoStep>;
     if constexpr (!Back) {
         if constexpr (fused) step.opacity += int64_t(blockIdx.y) * a.n;
-        project_view<Mode, false>(camera_args(a, blockIdx.y), step, i, gm, gs, gq);
+        project_view<Mode, false, WriteSortKeys>(camera_args<WriteSortKeys>(a, blockIdx.y), step, i, gm, gs, gq);
     } else {
         float opacity_grad = 0.f;
         for (int c = 0; c < a.cameras; ++c) {
-            auto view = camera_args(a, c);
+            auto view = camera_args<false>(a, c);
             float comp_grad = 0.f;
             if constexpr (fused) {
                 if (step.d_opacity) {
@@ -306,7 +318,7 @@ __global__ void project(lite_raster::ProjectionArgs a, Step step) {
                     }
                 }
             }
-            project_view<Mode, true>(view, step, i, gm, gs, gq, comp_grad);
+            project_view<Mode, true, false>(view, step, i, gm, gs, gq, comp_grad);
         }
         if constexpr (fused) {
             update_geometry(a, step, i, gm, gs, gq, opacity_grad);
@@ -321,8 +333,13 @@ __global__ void project(lite_raster::ProjectionArgs a, Step step) {
 template<int Mode, class Step>
 void launch(const lite_raster::ProjectionArgs &a, cudaStream_t stream, bool back, Step step) {
     const int blocks = (a.n - 1) / 128 + 1;
-    if (back) project<Mode, true><<<blocks,128,0,stream>>>(a, step);
-    else project<Mode, false><<<dim3(blocks, a.cameras),128,0,stream>>>(a, step);
+    if (back) {
+        project<Mode, true, false><<<blocks,128,0,stream>>>(a, step);
+    } else if (a.sort_keys) {
+        project<Mode, false, true><<<dim3(blocks, a.cameras),128,0,stream>>>(a, step);
+    } else {
+        project<Mode, false, false><<<dim3(blocks, a.cameras),128,0,stream>>>(a, step);
+    }
 }
 template<class Step>
 int dispatch(const lite_raster::ProjectionArgs *a, int mode, cudaStream_t stream, bool back, Step step) {

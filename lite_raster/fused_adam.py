@@ -8,7 +8,7 @@ from ._batch import check_batch
 from ._chained import project_encode
 from .backend import AdamGroup, P, ProjectionStep, check_launch, gpu_cc, library, pointer
 from .preprocess import _check_rows, _gather_geometry
-from .projection import _outputs, _position_stats, _run
+from .projection import _outputs, _position_stats, _run, _sort_buffers
 
 
 class BackwardAdam:
@@ -104,7 +104,7 @@ class BackwardAdam:
 class _ProjectAdam(torch.autograd.Function):
     @staticmethod
     def forward(ctx, ids, means, log_scales, quats, logits, view, K, center, spec, compensate, adam,
-                chained_isect, tile_size):
+                chained_isect, tile_size, sort):
         ctx.set_materialize_grads(False)
         raw = means, log_scales, quats, logits
         (pos, scales, rot, alpha), length = _gather_geometry(ids, raw)
@@ -113,10 +113,10 @@ class _ProjectAdam(torch.autograd.Function):
         opacity = pos.new_empty((len(view), len(ids)))
         if chained_isect is None:
             step = ProjectionStep(ids=pointer(ids), alpha=pointer(alpha), opacity=pointer(opacity))
-            _run(inputs, outputs, (), (), (), spec, False, step)
+            _run(inputs, outputs, (), (), (), spec, False, step, sort=sort)
             intersections = ()
         else:
-            intersections = project_encode(inputs, outputs, spec, chained_isect, tile_size, alpha, opacity)
+            intersections = project_encode(inputs, outputs, spec, chained_isect, tile_size, alpha, opacity, sort=sort)
         ctx.spec, ctx.adam = spec, adam
         radii, xy, _, conic, _, _, _, comp = outputs[:8]
         ctx.save_for_backward(ids, alpha, length, *inputs, radii, conic, comp, *raw)
@@ -131,21 +131,22 @@ class _ProjectAdam(torch.autograd.Function):
 
 
 def project_adam(pre, ids, means, scales, rotations, opacities, adam, *, eps, radius_clip,
-                 compensate=False, planes=False, normals=False, legacy=False, isect_tile_size=None, chained_isect=None):
+                 compensate=False, planes=False, normals=False, legacy=False, isect_tile_size=None,
+                 chained_isect=None, sort_direction=None, sort_keys=None):
     """Gather raw rows, project and return the opacity consumed by tile encoding and blending."""
     if pre[0].shape[:1] != (1,):
         raise ValueError("Use lite_raster.multi.project_adam for a batch of cameras")
     full, plane, normal, opacity, scales_out, *tail = project_adam_batch(
         pre, ids, means, scales, rotations, opacities, adam, eps=eps, radius_clip=radius_clip,
         compensate=compensate, planes=planes, normals=normals, legacy=legacy,
-        isect_tile_size=isect_tile_size, chained_isect=chained_isect)
+        isect_tile_size=isect_tile_size, chained_isect=chained_isect, sort_direction=sort_direction, sort_keys=sort_keys)
     return (full, plane[0] if plane is not None else None, normal[0] if normal is not None else None,
             opacity[0], scales_out, *tail)
 
 
 def project_adam_batch(pre, ids, means, scales, rotations, opacities, adam, *, eps, radius_clip,
                        compensate=False, planes=False, normals=False, legacy=False, isect_tile_size=None,
-                       chained_isect=None):
+                       chained_isect=None, sort_direction=None, sort_keys=None):
     _check_rows(ids, means)
     view, K, (w, h), center = pre
     n = len(means)
@@ -163,8 +164,9 @@ def project_adam_batch(pre, ids, means, scales, rotations, opacities, adam, *, e
     if chained_isect is None and isect_tile_size is not None:
         chained_isect = "precise"
     tile_size = 16 if isect_tile_size is None else isect_tile_size
+    sort = _sort_buffers(sort_direction, sort_keys, means, b, len(ids))
     result = _ProjectAdam.apply(ids, *inputs[:4], *(t.detach().contiguous() for t in inputs[4:]),
-                                (w, h, eps, radius_clip, mode), compensate, adam, chained_isect, tile_size)
+                                (w, h, eps, radius_clip, mode), compensate, adam, chained_isect, tile_size, sort)
     if chained_isect is not None:
         return result[:8], *result[8:12], result[12:]
     return result[:8], *result[8:]

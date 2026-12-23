@@ -22,7 +22,7 @@ std::array<Tensor, 4> encode(const ProjectionArgs& args, const Tensor& radii, co
     int width = (args.w - 1) / tile + 1, height = (args.h - 1) / tile + 1;
     TORCH_CHECK(int64_t(width) * height * args.cameras <= INT_MAX, "Tile IDs exceed int32");
     Tensor counts = at::empty_like(radii), ends;
-    TilePairs pairs{opacity, counts.data_ptr<int>(), nullptr, nullptr, tile, width, height, args.n};
+    TilePairs pairs{opacity, counts.data_ptr<int>(), nullptr, nullptr, tile, width, height, args.n, args.sort_keys};
     auto intersect = [&](const int64_t* end_ptr) {
         check(intersect_tiles(&pairs, args.cameras * args.n, static_cast<const float2*>(args.out[1]), radii.data_ptr<int>(),
                               static_cast<const float*>(args.out[2]), conics, end_ptr, stream));
@@ -68,6 +68,7 @@ std::array<Tensor, 4> encode(const ProjectionArgs& args, const Tensor& radii, co
 template<bool Precise>
 std::array<Tensor, 4> project_encode(const std::array<Tensor, 6>& inputs, const std::array<OptionalTensor, 10>& out,
                                     const OptionalTensor& alpha, const OptionalTensor& adam_opacity,
+                                    const OptionalTensor& sort_direction, const OptionalTensor& sort_keys,
                                     int w, int h, float eps, float clip, int mode, int tile) {
     c10::cuda::CUDAGuard guard(inputs[0].device());
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
@@ -87,6 +88,10 @@ std::array<Tensor, 4> project_encode(const std::array<Tensor, 6>& inputs, const 
     args.h = h;
     args.eps = eps;
     args.clip = clip;
+    if (sort_keys) {
+        args.sort_direction = sort_direction.value().data_ptr<float>();
+        args.sort_keys = reinterpret_cast<uint32_t*>(sort_keys->data_ptr<int>());
+    }
 
     if (adam_opacity) {
         ProjectionStep step{};

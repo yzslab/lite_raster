@@ -73,6 +73,66 @@ class MultiCamera(unittest.TestCase):
                         total += len(ids)
                     self.assertEqual(total, chains[2].numel())
 
+    def test_sort_perturbation_with_signed_depths(self):
+        device = self.means.device
+        means = torch.tensor([[.4, 0., 2.], [-3., 0., 2.1], [0., 0., -1.]], device=device, requires_grad=True)
+        scales = torch.full_like(means, .8, requires_grad=True)
+        quats = torch.tensor([[1., 0., 0., 0.]] * len(means), device=device)
+        alpha = torch.tensor([.85, .8, .8], device=device)
+        rgb = torch.eye(3, device=device)
+        K = torch.tensor([[6., 0., 16.], [0., 6., 16.], [0., 0., 1.]], device=device)
+
+        for b in (1, 4):
+            api = single if b == 1 else multi
+            pre = torch.eye(4, device=device).repeat(b, 1, 1), K.repeat(b, 1, 1), (32, 32), means.new_zeros((b, 3))
+            zero = means.new_zeros((b, 2))
+            direction = zero.clone()
+            direction[0, 0] = 1.  # The second gaussian's sort depth becomes negative.
+
+            def render(kind, direction, *, chained=True, backward="chunk"):
+                keys = None if direction is None else torch.empty((b, len(means)), dtype=torch.int32, device=device)
+                options = dict(planes=True, sort_direction=direction, sort_keys=keys)
+                precise = kind == "precise"
+                if chained:
+                    options.update(chained_isect=kind, isect_opacities=alpha if precise else None)
+                full, planes, _, *extra = api.project(pre, means, scales, quats, **options)
+                radii, xy, z, conic = full[:4]
+                encoder = api.isect_encode_precise if precise else api.isect_encode
+                lists = extra[0] if chained else encoder(pre, full, alpha, sort_keys=keys)
+                if b == 1:
+                    xy, z, conic = xy[0], z[0], conic[0]
+                result = api.rasterize(xy, conic, alpha, rgb, z, planes, None, None, K, lists[3], lists[2], pre[2],
+                                       Mode.EXPECTED | Mode.RADE, backward_impl=backward)
+                images = result.render, result.exp_depth
+                grads = torch.autograd.grad(sum(image.square().mean() for image in images), (means, scales))
+                return lists, z.reshape(b, -1)[radii > 0], images, grads
+
+            for kind in ("bbox", "precise"):
+                with self.subTest(b=b, kind=kind):
+                    base, base_z, base_images, base_grads = render(kind, None)
+                    flat, _, flat_images, flat_grads = render(kind, zero)
+                    shifted, shifted_z, images, grads = render(kind, direction)
+                    separate, _, separate_images, warp_grads = render(kind, direction, chained=False, backward="warp")
+                    for i in (0, 2, 3):
+                        self.assertTrue(torch.equal(base[i], flat[i]))
+                    for lhs, rhs in zip(base_images, flat_images):
+                        self.assertTrue(torch.equal(lhs, rhs))
+                    self.assertTrue(torch.equal(base_z, shifted_z))
+                    self.assertTrue(torch.equal(base[1] >> 32, shifted[1] >> 32))
+                    self.assertTrue(torch.equal(base[0], shifted[0]))
+                    self.assertTrue(torch.equal(base[3], shifted[3]))
+                    self.assertFalse(torch.equal(base[2], shifted[2]))
+                    neg_keys = shifted[1][shifted[2] == 1] & 0xffffffff
+                    self.assertTrue(neg_keys.numel() and (neg_keys < 0x80000000).all())
+                    self.assertGreater((base_images[0] - images[0]).abs().max().item(), .01)
+                    if b > 1:
+                        for lhs, rhs in zip(base_images, images):
+                            self.assertTrue(torch.equal(lhs[1:], rhs[1:]))
+                    for lhs, rhs in zip(shifted + images, separate + separate_images):
+                        self.assertTrue(torch.equal(lhs, rhs))
+                    for lhs, rhs in (*zip(base_grads, flat_grads), *zip(grads, warp_grads)):
+                        self.close(lhs, rhs)
+
     def render(self, api, idx, mode, flags, stats):
         batch = idx is None
         pre = self.pre(idx)

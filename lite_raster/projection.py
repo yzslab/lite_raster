@@ -6,9 +6,10 @@ import torch
 from ._batch import check_batch
 from ._chained import project_encode
 from .backend import P, ProjectionArgs, check_launch, gpu_cc, library, pointer
+from .intersections import _check_sort_keys
 
 
-def _run(inputs, outputs, upstream, grads, stats, spec, backward, step=None):
+def _run(inputs, outputs, upstream, grads, stats, spec, backward, step=None, *, sort=(None, None)):
     w, h, eps, radius_clip, mode = spec
     means = inputs[0]
     if not len(means):
@@ -17,6 +18,7 @@ def _run(inputs, outputs, upstream, grads, stats, spec, backward, step=None):
         (P * 6)(*map(pointer, inputs)), (P * 10)(*map(pointer, outputs)),
         (P * 10)(*map(pointer, upstream)), (P * 4)(*map(pointer, grads)),
         (P * 4)(*map(pointer, stats)), len(means), w, h, eps, radius_clip, len(inputs[3]),
+        *map(pointer, sort),
     )
     with torch.cuda.device(means.device):
         lib = library("fused_projection", gpu_cc(means.device))
@@ -25,6 +27,16 @@ def _run(inputs, outputs, upstream, grads, stats, spec, backward, step=None):
             check_launch(lib.projection(ct.byref(args), mode, stream, backward))
         else:
             check_launch(lib.projection_adam(ct.byref(args), mode, stream, backward, ct.byref(step)))
+
+
+def _sort_buffers(direction, keys, reference, b, n):
+    if direction is None and keys is None:
+        return None, None
+    if (direction is None or direction.shape != (b, 2) or direction.dtype != torch.float32
+            or direction.device != reference.device or not direction.is_contiguous() or direction.requires_grad):
+        raise ValueError("Expected contiguous FP32 sort_direction [B,2] on the projection device without gradients")
+    _check_sort_keys(keys, reference, b, n)
+    return direction, keys
 
 
 def _outputs(means, mode, compensate, b=1):
@@ -61,17 +73,17 @@ def _position_stats(means, state, b=1):
 
 class _Projection(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, means, scales, quats, view, K, center, spec, compensate, isect):
+    def forward(ctx, means, scales, quats, view, K, center, spec, compensate, isect, sort):
         ctx.set_materialize_grads(False)
         ctx.spec = spec
         inputs = means, scales, quats, view, K, center
         outputs = _outputs(means, spec[-1], compensate, len(view))
         radii, xy, _, conic, _, _, _, comp = outputs[:8]
         if isect is None:
-            _run(inputs, outputs, (), (), (), spec, False)
+            _run(inputs, outputs, (), (), (), spec, False, sort=sort)
             intersections = ()
         else:
-            intersections = project_encode(inputs, outputs, spec, *isect)
+            intersections = project_encode(inputs, outputs, spec, *isect, sort=sort)
         ctx.save_for_backward(*inputs, radii, conic, comp)
         ctx.position_moment_state = {}
         xy.position_moment_state = ctx.position_moment_state
@@ -92,23 +104,33 @@ class _Projection(torch.autograd.Function):
 
 
 def project(pre, means, scales, quats, eps=0.3, radius_clip=0., compensate=False, planes=False, normals=False,
-            legacy=False, *, isect_opacities=None, tile_size=16, chained_isect=None):
+            legacy=False, *, isect_opacities=None, tile_size=16, chained_isect=None,
+            sort_direction=None, sort_keys=None):
     """Optionally return tile lists. chained_isect='bbox' or 'precise' runs separate kernels
     in one C++ call. Precise encoding takes activated, pre-AA isect_opacities.
     Passing only isect_opacities selects chained precise encoding.
+    See project_batch for the optional sort_direction and sort_keys buffers.
     """
     if pre[0].shape[:1] != (1,):
         raise ValueError("Use lite_raster.multi.project for a batch of cameras")
     full, planes_out, normals_out, *tail = project_batch(
         pre, means, scales, quats, eps, radius_clip, compensate, planes, normals, legacy,
-        isect_opacities=isect_opacities, tile_size=tile_size, chained_isect=chained_isect)
+        isect_opacities=isect_opacities, tile_size=tile_size, chained_isect=chained_isect,
+        sort_direction=sort_direction, sort_keys=sort_keys)
     return (full, planes_out[0] if planes_out is not None else None,
             normals_out[0] if normals_out is not None else None, *tail)
 
 
 def project_batch(pre, means, scales, quats, eps=0.3, radius_clip=0., compensate=False, planes=False,
-                  normals=False, legacy=False, *, isect_opacities=None, tile_size=16, chained_isect=None):
-    """Project shared [N,3] means into B equal-sized views, preserving B on all projected outputs."""
+                  normals=False, legacy=False, *, isect_opacities=None, tile_size=16, chained_isect=None,
+                  sort_direction=None, sort_keys=None):
+    """Project shared [N,3] means into B equal-sized views.
+
+    With FP32 sort_direction [B,2], write sortable depth keys into the supplied
+    int32 scratch tensor sort_keys [B,N]. Center depth stays in the projection
+    output. Invisible rows have undefined keys. Pass the same buffer to a
+    standalone intersection encoder, or let chained encoding use it directly.
+    """
     view, K, (w, h), center = pre
     inputs = (means, scales, quats, view, K, center)
     n = len(means)
@@ -128,8 +150,9 @@ def project_batch(pre, means, scales, quats, eps=0.3, radius_clip=0., compensate
     if chained_isect is None and isect_opacities is not None:
         chained_isect = "precise"
     isect = (chained_isect, tile_size, isect_opacities) if chained_isect is not None else None
+    sort = _sort_buffers(sort_direction, sort_keys, means, b, n)
     result = _Projection.apply(*(t.contiguous() for t in inputs), (w, h, eps, radius_clip, mode),
-                               compensate, isect)
+                               compensate, isect, sort)
     if isect is not None:
         return result[:8], result[8], result[9], result[10:]
     return result[:8], result[8], result[9]

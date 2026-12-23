@@ -1,4 +1,4 @@
-"""Camera-major tile lists in gsplat order. Tile IDs and FP32 center Z form a 64-bit key."""
+"""Camera-major tile lists with a 64-bit tile and depth sort key."""
 import ctypes as ct
 
 import torch
@@ -53,7 +53,13 @@ def _buffers(counts, capacity):
     return counts.new_empty(capacity, dtype=torch.int64), counts.new_empty(capacity)
 
 
-def _encode(pre, projection, opacity, tile_size, precise):
+def _check_sort_keys(keys, reference, b, n):
+    if (keys is None or keys.shape != (b, n) or keys.dtype != torch.int32
+            or keys.device != reference.device or not keys.is_contiguous()):
+        raise ValueError("Expected contiguous int32 sort_keys [B,N] on the projection device")
+
+
+def _encode(pre, projection, opacity, tile_size, precise, sort_keys):
     radii, xy, z, conics = projection[:4]
     if radii.ndim != 2:
         raise ValueError("Expected radii [B,N]")
@@ -70,6 +76,8 @@ def _encode(pre, projection, opacity, tile_size, precise):
         opacity = _opacity(opacity, radii, n, b)
     if any(t.shape != shape or t.dtype != torch.float32 or t.device != radii.device for t, shape in floats):
         raise ValueError("Expected dense FP32 camera projection tensors on the radii device")
+    if sort_keys is not None:
+        _check_sort_keys(sort_keys, radii, b, n)
     inputs = [t.contiguous() for t in (xy, radii, z)]
     conics = conics.contiguous() if precise else None
     with torch.cuda.device(radii.device):
@@ -79,7 +87,7 @@ def _encode(pre, projection, opacity, tile_size, precise):
             lib = library("intersections", gpu_cc(radii.device))
             stream = torch.cuda.current_stream().cuda_stream
             args = (b*n, *map(pointer, inputs), pointer(conics))
-            pairs = TilePairs(pointer(opacity), pointer(counts), None, None, *grid, n)
+            pairs = TilePairs(pointer(opacity), pointer(counts), None, None, *grid, n, pointer(sort_keys))
             check_launch(lib.intersect_tiles(ct.byref(pairs), *args, None, stream))
             ends = counts.reshape(-1).cumsum(0, dtype=torch.int64)
             length = int(ends[-1].item())
@@ -92,11 +100,11 @@ def _encode(pre, projection, opacity, tile_size, precise):
         return _sorted_list(counts, keys, ids, grid)
 
 
-def isect_encode_precise(preprocessed_camera, projection_results, opacities, tile_size=16):
-    """Encode exact ellipse–tile intersections using effective (AA-compensated) opacity."""
-    return _encode(preprocessed_camera, projection_results, opacities, tile_size, True)
+def isect_encode_precise(preprocessed_camera, projection_results, opacities, tile_size=16, *, sort_keys=None):
+    """Encode ellipse–tile intersections using effective opacity and optional projection sort_keys."""
+    return _encode(preprocessed_camera, projection_results, opacities, tile_size, True, sort_keys)
 
 
-def isect_encode(preprocessed_camera, projection_results, opacities=None, tile_size=16):
-    """Encode radius bounding boxes, as in the default gsplat v1 renderer."""
-    return _encode(preprocessed_camera, projection_results, None, tile_size, False)
+def isect_encode(preprocessed_camera, projection_results, opacities=None, tile_size=16, *, sort_keys=None):
+    """Encode radius bounding boxes using center depth or optional projection sort_keys."""
+    return _encode(preprocessed_camera, projection_results, None, tile_size, False, sort_keys)

@@ -40,7 +40,7 @@ class ProjectionStep(ct.Structure):
 
 class TilePairs(ct.Structure):
     _fields_ = [(name, P) for name in ("opacity", "counts", "keys", "ids")] + [
-        (name, ct.c_int) for name in ("tile_size", "width", "height", "points_per_camera")]
+        (name, ct.c_int) for name in ("tile_size", "width", "height", "points_per_camera")] + [("sort_keys", P)]
 
 
 class ProjectionArgs(ct.Structure):
@@ -49,6 +49,7 @@ class ProjectionArgs(ct.Structure):
         ("grads", P * 4), ("stats", P * 4),
         ("n", ct.c_int), ("width", ct.c_int), ("height", ct.c_int),
         ("eps", ct.c_float), ("radius_clip", ct.c_float), ("cameras", ct.c_int),
+        ("sort_direction", P), ("sort_keys", P),
     ]
 
 
@@ -76,6 +77,8 @@ def library(source, cc, channels=0, flags=0):
         lib.launch_depth_normal.argtypes = [P, P, P, ct.c_int, ct.c_int, P, ct.c_int, P]
     elif source == "cluster_adam":
         lib.cluster_adam.argtypes = [P] * 5 + [ct.c_int64, ct.c_int64, ct.c_int, ct.c_bool] + [ct.c_float] * 4 + [P]
+    elif source == "mcmc_perturb":
+        lib.mcmc_perturb.argtypes = [P] * 5 + [ct.c_int64, ct.c_float, ct.c_float, P]
     elif source in ("cluster_cull", "cluster_bounds"):
         lib.cluster_cull.argtypes = [P] * 5 + [ct.c_int] * 5 + [ct.c_float, P, P]
         if source == "cluster_bounds":

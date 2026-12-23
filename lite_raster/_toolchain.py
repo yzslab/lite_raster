@@ -7,6 +7,7 @@ import os
 import platform
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -30,6 +31,7 @@ _INCLUDES = {
     "cluster_preprocess": ("sh_color.cu", "adam.cuh", "projection_api.h"),
     "cluster_bounds": ("cluster_cull.cu",),
     "cluster_cull": (), "cluster_adam": ("adam.cuh", "projection_api.h"), "sh_color": (), "depth_normal": (),
+    "mcmc_perturb": (),
 }
 
 
@@ -68,6 +70,7 @@ def _build_lock(target):
     marker = target.with_suffix(".building")
     deadline = time.monotonic() + _LOCK_WAIT_SECONDS
     owned = False
+    waiting = False
     while True:
         try:
             marker.mkdir()
@@ -76,6 +79,10 @@ def _build_lock(target):
         except FileExistsError:
             if target.is_file() or time.monotonic() >= deadline:
                 break
+            if not waiting:
+                print(f"[lite_raster] Waiting for another process to compile {target.name}...",
+                      file=sys.stderr, flush=True)
+                waiting = True
             time.sleep(0.2)
         except OSError:
             break
@@ -97,6 +104,8 @@ def _publish(target, command):
         # they hold the lock use separate NVCC intermediates and linker outputs.
         with tempfile.TemporaryDirectory(dir=target.parent, prefix=".build-") as directory:
             output = Path(directory) / target.name
+            print(f"[lite_raster] Compiling extension {target.name} (this may take a while)...",
+                  file=sys.stderr, flush=True)
             try:
                 subprocess.run([*command, "-o", str(output)], check=True, env={**os.environ, "TMPDIR": directory})
             except subprocess.CalledProcessError:
@@ -149,7 +158,7 @@ def compiled_path(source, cc, channels=0, flags=0):
         options.append("--use_fast_math")
     if source == "depth_normal":
         options.append("--fmad=false")
-    if source == "fused_projection":
+    if source in ("fused_projection", "mcmc_perturb"):
         glm = _glm_include()
         digest.update((glm / "glm/detail/setup.hpp").read_bytes())
         options += ["--expt-relaxed-constexpr", "-I" + str(glm)]
