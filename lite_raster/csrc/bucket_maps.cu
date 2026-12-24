@@ -5,6 +5,7 @@
 #include <math_constants.h>
 #include "bucket_api.cuh"
 #include "bucket_packed.cuh"
+#include "bucket_tasks.cuh"
 
 #ifndef BUCKET_SIZE
 #define BUCKET_SIZE 128
@@ -77,15 +78,18 @@ __device__ __forceinline__ StagedSplat load_staged(const Args &a, int id) {
     return item;
 }
 
-__global__ void forward(BucketArgs data) {
+template<int Strips> __global__ void forward(BucketArgs data) {
+    constexpr int Stage = Area / Strips;
     Args a = data.raster;
-    const int tw = gridDim.x, th = gridDim.y, ntiles = tw * th * gridDim.z;
-    const int linear = (blockIdx.z * th + blockIdx.y) * tw + blockIdx.x;
+    const int tw = gridDim.x / Strips, th = gridDim.y, ntiles = tw * th * gridDim.z;
+    const int linear = (blockIdx.z * th + blockIdx.y) * tw + blockIdx.x / Strips;
+    const int strip = blockIdx.x % Strips;
     const int tile = data.order ? data.order[linear] : linear;
     const int camera = tile / (tw * th), tx = tile % tw, ty = (tile / tw) % th;
     bucket_camera_images<D>(a, camera);
-    const int local = threadIdx.y * TileWidth + threadIdx.x;
-    const int x = tx * TileWidth + threadIdx.x, y = ty * TileHeight + threadIdx.y;
+    const int thread = threadIdx.y * TileWidth + threadIdx.x;
+    const int local = strip * Stage + thread;
+    const int x = tx * TileWidth + threadIdx.x, y = ty * TileHeight + local / TileWidth;
     const int pixel = y * a.width + x, area = a.width * a.height;
     const bool inside = x < a.width && y < a.height;
     const auto *offsets = static_cast<const int *>(a.in[Offsets]);
@@ -104,12 +108,12 @@ __global__ void forward(BucketArgs data) {
         const float u = (x + .5f - k[2]) / k[0], v = (y + .5f - k[5]) / k[4];
         ray_z = rsqrtf(1.f + u * u + v * v);
     }
-    __shared__ StagedSplat splats[Area];
+    __shared__ StagedSplat splats[Stage];
     __shared__ int last_warp[Area / 32];
-    for (int base = begin; base < end; base += Area) {
+    for (int base = begin; base < end; base += Stage) {
         if (__syncthreads_count(!done) == 0) break;
-        const int length = min(Area, end - base);
-        if (local < length) splats[local] = load_staged(a, ids[base + local]);
+        const int length = min(Stage, end - base);
+        if (thread < length) splats[thread] = load_staged(a, ids[base + thread]);
         __syncthreads();
         for (int chunk = 0; chunk < length; chunk += 32) {
             const int lane = local & 31, warp = local / 32;
@@ -285,17 +289,19 @@ __global__ void forward(BucketArgs data) {
             write_normal(a.out[Nrm], pixel, area, n);
         }
     }
-    int mx = HardBlend ? max(last, hlast) : last;
-    #pragma unroll
-    for (int d = 16; d; d >>= 1) mx = max(mx, __shfl_down_sync(All, mx, d));
-    if ((local & 31) == 0) last_warp[local / 32] = mx;
-    __syncthreads();
-    mx = -1;
-    #pragma unroll
-    for (int i = 0; i < Area / 32; ++i) mx = max(mx, last_warp[i]);
-    const int first = tile + begin / BucketSize, stop = tile + 1 + end / BucketSize;
-    for (int i = first + local; i < stop; i += Area)
-        data.tasks[i] = int64_t(begin) + int64_t(i - first) * BucketSize <= mx ? tile : -1;
+    if constexpr (Strips == 1) {
+        int mx = HardBlend ? max(last, hlast) : last;
+        #pragma unroll
+        for (int d = 16; d; d >>= 1) mx = max(mx, __shfl_down_sync(All, mx, d));
+        if ((local & 31) == 0) last_warp[local / 32] = mx;
+        __syncthreads();
+        mx = -1;
+        #pragma unroll
+        for (int i = 0; i < Area / 32; ++i) mx = max(mx, last_warp[i]);
+        const int first = tile + begin / BucketSize, stop = tile + 1 + end / BucketSize;
+        for (int i = first + local; i < stop; i += Area)
+            data.tasks[i] = int64_t(begin) + int64_t(i - first) * BucketSize <= mx ? tile : -1;
+    }
 }
 
 template<bool Enabled=Wide> __global__ void wide_suffix(BucketArgs data) {
@@ -592,7 +598,13 @@ extern "C" int bucket_launch(const BucketArgs *data, cudaStream_t stream, bool b
             const auto err = cudaGetLastError();
             if (err != cudaSuccess) return err;
         }
-        forward<<<dim3(w, h, a.cameras), dim3(TileWidth, TileHeight), 0, stream>>>(*data);
+        forward<BucketForwardStrips><<<dim3(w*BucketForwardStrips, h, a.cameras),
+            dim3(TileWidth, TileHeight/BucketForwardStrips), 0, stream>>>(*data);
+        if constexpr (BucketForwardStrips > 1) {
+            const auto status = cudaGetLastError();
+            if (status != cudaSuccess) return status;
+            return launch_bucket_strip_tasks<BucketSize, HardBlend>(*data, w, h, stream);
+        }
     } else {
         if constexpr (Wide) {
             wide_suffix<<<dim3(w,h,a.cameras),dim3(TileWidth,TileHeight),0,stream>>>(*data);

@@ -91,6 +91,9 @@ class _Raster(torch.autograd.Function):
         bucket_options = extra[0] if extra else _bucket.BucketOptions()
         flat_gradients = extra[1] if len(extra)>1 else False
         tile = extra[2] if len(extra) > 2 else DEFAULT_TILE
+        if (impl == "bucket" and bucket_options.packed is None
+                and bucket_options.half2 and bucket_options.forward_strips == 4):
+            bucket_options = bucket_options._replace(packed_half2=True)
         ctx.spec = (w, h, f, impl, bucket_options._replace(packed=None), flat_gradients, tile)
         inputs = (xy, conic, opacity, colors, z, plane, normals, bg, K, offsets, ids)
 
@@ -123,7 +126,7 @@ class _Raster(torch.autograd.Function):
         hit = cache[-1]
         if impl == "bucket":
             cache += _bucket.allocate(xy, ids, w, h, f, colors.shape[-1], bucket_options, tile)
-        _run(inputs, outputs, cache, spec)
+        _run(inputs, outputs, cache, (w, h, f, impl, bucket_options, flat_gradients, tile))
         ctx.save_for_backward(*inputs, *outputs, *cache)
         if hit is not None:
             ctx.mark_non_differentiable(hit)
@@ -219,7 +222,7 @@ def rasterize(
     xy, conics, opacity, colors, z, planes, normals, background, K, offsets, ids, size, flags,
     *, backward_impl="warp", compute_max_transmittance=False, compute_blend_weight=False,
     bucket_size=128, bucket_half2=False, bucket_half_cache=False, bucket_lpt=True, bucket_packed=None,
-    flat_gradients=False, bucket_alpha_cap=.999, tile_size=16,
+    flat_gradients=False, bucket_alpha_cap=.999, tile_size=16, bucket_forward_strips=1, bucket_packed_half2=False,
 ) -> RasterResult:
     """Single pinhole view, float32. Tile size is pixels in (width, height) order.
 
@@ -233,6 +236,9 @@ def rasterize(
     checkpoint forward and backward kernels for all image outputs, with an
     optional Half2 alpha calculation and compressed cache for RGB/alpha.
     Hard depth, hard inverse depth and hard alpha use the FP32 map kernels.
+    With 16x16 tiles, bucket_forward_strips=4 assigns the four pixel strips
+    of a tile to independent CUDA blocks in the Bucket forward pass.
+    Set bucket_packed_half2 when bucket_packed carries precomputed conic coefficients.
 
     Full chunk or bucket backward can attach either or both blend statistics to xy.
     Set the corresponding keyword or set xy.compute_max_transmittance and
@@ -244,26 +250,29 @@ def rasterize(
     """
     return _rasterize(xy, conics, opacity, colors, z, planes, normals, background, K, offsets, ids, size, flags,
                       backward_impl, compute_max_transmittance, compute_blend_weight, batched=False,
-                      bucket_options=_bucket.BucketOptions(bucket_size, bucket_half2, bucket_half_cache, bucket_lpt, bucket_packed, bucket_alpha_cap),
+                      bucket_options=_bucket.BucketOptions(bucket_size, bucket_half2, bucket_half_cache, bucket_lpt, bucket_packed,
+                                                           bucket_alpha_cap, bucket_forward_strips, bucket_packed_half2),
                       flat_gradients=flat_gradients, tile_size=tile_size)
 
 
 def rasterize_batch(xy, conics, opacity, colors, z, planes, normals, background, K, offsets, ids, size, flags,
                     *, backward_impl="warp", compute_max_transmittance=False, compute_blend_weight=False,
                     bucket_size=128, bucket_half2=False, bucket_half_cache=False, bucket_lpt=True, bucket_packed=None,
-                    flat_gradients=False, bucket_alpha_cap=.999, tile_size=16):
+                    flat_gradients=False, bucket_alpha_cap=.999, tile_size=16, bucket_forward_strips=1, bucket_packed_half2=False):
     """Rasterize [B,N,2] projected centers into contiguous [B,C,H,W] images."""
     return _rasterize(xy, conics, opacity, colors, z, planes, normals, background, K, offsets, ids, size, flags,
                       backward_impl, compute_max_transmittance, compute_blend_weight, batched=True,
-                      bucket_options=_bucket.BucketOptions(bucket_size, bucket_half2, bucket_half_cache, bucket_lpt, bucket_packed, bucket_alpha_cap),
+                      bucket_options=_bucket.BucketOptions(bucket_size, bucket_half2, bucket_half_cache, bucket_lpt, bucket_packed,
+                                                           bucket_alpha_cap, bucket_forward_strips, bucket_packed_half2),
                       flat_gradients=flat_gradients, tile_size=tile_size)
 
 
 def _rasterize(xy, conics, opacity, colors, z, planes, normals, background, K, offsets, ids, size, flags,
                backward_impl, compute_max_transmittance, compute_blend_weight, batched, bucket_options, flat_gradients, tile_size):
     w, h = size
+    tile = raster_tile_shape(tile_size)
     if backward_impl == "bucket":
-        bucket_options.validate()
+        bucket_options.validate(tile)
     elif backward_impl not in _BACKWARD_SOURCES:
         raise ValueError("backward_impl must be 'pixel', 'warp', 'chunk' or 'bucket'")
     if (xy.ndim != (3 if batched else 2) or xy.shape[-1] != 2 or not xy.is_cuda
@@ -281,7 +290,6 @@ def _rasterize(xy, conics, opacity, colors, z, planes, normals, background, K, o
         spec_flags |= CHUNK_MAX_TRANSMITTANCE
     if compute_blend_weight:
         spec_flags |= CHUNK_BLEND_WEIGHT
-    tile = raster_tile_shape(tile_size)
     tile_w, tile_h = tile
     grid = ((h - 1) // tile_h + 1, (w - 1) // tile_w + 1)
     offset_shapes = ((b, *grid),) if batched else (grid, (1, *grid))

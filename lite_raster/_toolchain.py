@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 
 
-from ._tile import DEFAULT_TILE, tile_defines
+from ._tile import DEFAULT_TILE, tile_defines, validate_bucket_forward_strips
 
 
 HERE = Path(__file__).resolve().parent / "csrc"
@@ -28,8 +28,8 @@ _INCLUDES = {
     "raster": ("raster_args.cuh",),
     "warp_backward": ("raster_args.cuh",),
     "chunk_backward": ("raster_args.cuh", "chunk_maps.cuh", "raster_replay.cuh"),
-    "bucket_maps": ("raster_args.cuh", "chunk_maps.cuh", "raster_replay.cuh", "bucket_api.cuh", "bucket_order.cuh", "bucket_packed.cuh"),
-    "bucket_rgb": ("raster_args.cuh", "bucket_api.cuh", "bucket_order.cuh", "bucket_packed.cuh"),
+    "bucket_maps": ("raster_args.cuh", "chunk_maps.cuh", "raster_replay.cuh", "bucket_api.cuh", "bucket_order.cuh", "bucket_packed.cuh", "bucket_tasks.cuh"),
+    "bucket_rgb": ("raster_args.cuh", "bucket_api.cuh", "bucket_order.cuh", "bucket_packed.cuh", "bucket_tasks.cuh"),
     "fused_projection": ("pinhole.cuh", "rade_geometry.cuh", "adam.cuh", "rounding.cuh", "projection_api.h", "tile_intersections.cuh"),
     "intersections": ("tile_intersections.cuh", "projection_api.h", "packed_sort.cuh", "two_stage_sort.cuh"),
     "tile_loss": ("rgb_error.cuh",),
@@ -136,7 +136,7 @@ def _publish(target, command):
                 os.replace(output, target)
 
 
-def compiled_path(source, cc, channels=0, flags=0, variant=(), *, tile=DEFAULT_TILE):
+def compiled_path(source, cc, channels=0, flags=0, variant=(), *, tile=DEFAULT_TILE, forward_strips=1):
     if source not in _INCLUDES:
         raise ValueError(f"Unknown lite_raster operation: {source}")
     if source in RASTER_LIBRARIES:
@@ -163,6 +163,9 @@ def compiled_path(source, cc, channels=0, flags=0, variant=(), *, tile=DEFAULT_T
     if tile != DEFAULT_TILE:
         options.extend(tile_defines(tile))
     if source in BUCKET_LIBRARIES:
+        validate_bucket_forward_strips(forward_strips, tile)
+        if forward_strips == 4:
+            options.append("-DBUCKET_FORWARD_STRIPS=4")
         size, half, compressed, *alpha = variant
         if alpha and alpha[-1] == "half2_conic":
             if source != "bucket_rgb" or not half:

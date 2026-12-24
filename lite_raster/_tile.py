@@ -29,3 +29,10 @@ def raster_tile_shape(size):
 def tile_defines(size):
     width, height = raster_tile_shape(size)
     return (f"-DLR_TILE_W={width}", f"-DLR_TILE_H={height}")
+
+
+def validate_bucket_forward_strips(strips, tile):
+    if strips not in (1, 4):
+        raise ValueError("bucket_forward_strips must be 1 or 4")
+    if strips == 4 and tile != DEFAULT_TILE:
+        raise ValueError("Four Bucket forward strips require a 16x16 tile")

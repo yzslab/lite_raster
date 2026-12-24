@@ -72,7 +72,8 @@ class BucketReplay(unittest.TestCase):
             K, offsets = K[0], offsets[0]
         return inputs, K, offsets, ids
 
-    def render(self, b, scene, flags, implementation, *, sparse=False, half=False, candidate=False, tile=(16, 16)):
+    def render(self, b, scene, flags, implementation, *, sparse=False, half=False, candidate=False,
+               tile=(16, 16), forward_strips=1):
         inputs, K, offsets, ids = scene
         inputs = tuple(t.clone().requires_grad_() for t in inputs)
         xy = inputs[0]
@@ -83,6 +84,7 @@ class BucketReplay(unittest.TestCase):
         api = single if b == 1 else multi
         out = api.rasterize(*inputs, K, offsets, ids, (19, 21), flags,
                             backward_impl=implementation, bucket_half2=half, bucket_half_cache=half, tile_size=tile,
+                            bucket_forward_strips=forward_strips,
                             compute_max_transmittance=not candidate, compute_blend_weight=not candidate)
         images = [out.render] if sparse else [t for t in out[:-1] if t is not None]
         if sparse and out.exp_depth is not None:
@@ -124,6 +126,26 @@ class BucketReplay(unittest.TestCase):
                     for expected, observed in zip(ref, result):
                         if expected is not None:
                             torch.testing.assert_close(expected, observed, rtol=5e-4, atol=5e-5)
+
+    def test_four_strips_match_standard_bucket(self):
+        maps = Mode.ALPHA | Mode.HIT | Mode.HARD | Mode.EXPECTED | Mode.NORMAL | Mode.RADE
+        for b, channels, flags, half in ((1, 3, Mode.ALPHA | Mode.HIT, True),
+                                         (4, 3, Mode.ALPHA, False),
+                                         (4, 3, maps, False),
+                                         (1, 9, maps, False)):
+            with self.subTest(batch=b, channels=channels, flags=flags, half=half):
+                scene = self.scene(b, channels, 257)
+                (ref_images, *ref_grads) = self.render(b, scene, flags, "bucket", half=half)
+                (images, *grads) = self.render(b, scene, flags, "bucket", half=half, forward_strips=4)
+                for expected, actual in zip(ref_images, images):
+                    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+                for refs, actuals in zip(ref_grads, grads):
+                    for expected, actual in zip(refs, actuals):
+                        if expected is not None:
+                            torch.testing.assert_close(actual, expected, rtol=5e-4, atol=5e-5)
+        with self.assertRaisesRegex(ValueError, "require a 16x16 tile"):
+            tile = (16, 8)
+            self.render(1, self.scene(1, 3, tile=tile), Mode(0), "bucket", tile=tile, forward_strips=4)
 
     def test_half_and_candidate(self):
         for b in (1, 4):

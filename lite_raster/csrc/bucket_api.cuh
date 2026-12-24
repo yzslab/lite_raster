@@ -2,8 +2,15 @@
 #ifndef LITE_RASTER_ALPHA_CAP
 #define LITE_RASTER_ALPHA_CAP .999f
 #endif
+#ifndef BUCKET_FORWARD_STRIPS
+#define BUCKET_FORWARD_STRIPS 1
+#endif
 #include <cstdint>
 #include "raster_args.cuh"
+
+constexpr int BucketForwardStrips = BUCKET_FORWARD_STRIPS;
+static_assert(BucketForwardStrips == 1 || BucketForwardStrips == 4);
+static_assert(BucketForwardStrips == 1 || (TileWidth == 16 && TileHeight == 16));
 
 // A checkpoint stores the state after an internal bucket boundary. The task
 // table has one slot per possible bucket. Each backward uses its own counter.

@@ -73,8 +73,9 @@ class _IndexedSH(torch.autograd.Function):
                     len(ids), degree, 1 + rest.shape[1], cameras)
         else:
             with torch.cuda.device(dirs.device):
-                kernel = library("cluster_preprocess", gpu_cc(dirs.device)).colors_pack
-                args = (P * 12)(*map(pointer, (*buffers, *pack)))
+                lib = library("cluster_preprocess", gpu_cc(dirs.device))
+                kernel = lib.colors_pack_half2 if len(pack) == 6 and pack[5] else lib.colors_pack
+                args = (P * 12)(*map(pointer, (*buffers, *pack[:5])))
                 check_launch(kernel(args,len(ids),degree,1+rest.shape[1],cameras,
                                     torch.cuda.current_stream().cuda_stream,rest.dtype == torch.bfloat16))
             torch.autograd.graph.increment_version((visible,pack[3]))
@@ -109,11 +110,11 @@ def indexed_sh_color(ids, dirs, visible, dc, rest, degree, *, adam=None, bucket_
     if adam is None or not adam.sh_direction_grad:
         dirs = dirs.detach()
     if bucket_pack is not None:
-        xy, conic, opacity, packed, radii = bucket_pack
         shapes = ((*dirs.shape[:-1],2), dirs.shape, dirs.shape[:-1], (dirs.numel()//3,12), dirs.shape[:-1])
         dtypes = (torch.float32,)*4+(torch.int32,)
-        if any(t.shape != shape or t.device != dirs.device or t.dtype != dtype or not t.is_contiguous()
-               for t,shape,dtype in zip(bucket_pack,shapes,dtypes)) or not visible.is_contiguous():
+        if (len(bucket_pack) not in (5, 6) or (len(bucket_pack) == 6 and not isinstance(bucket_pack[5], bool))
+                or any(t.shape != shape or t.device != dirs.device or t.dtype != dtype or not t.is_contiguous()
+                       for t,shape,dtype in zip(bucket_pack[:5],shapes,dtypes)) or not visible.is_contiguous()):
             raise ValueError("Invalid RGB bucket packing buffers")
     return _IndexedSH.apply(ids, dirs.contiguous(), visible.contiguous(), dc, rest, degree, adam, bucket_pack)
 

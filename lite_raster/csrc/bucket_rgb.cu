@@ -5,6 +5,7 @@
 #include <math_constants.h>
 #include "bucket_api.cuh"
 #include "bucket_packed.cuh"
+#include "bucket_tasks.cuh"
 
 #ifndef BUCKET_SIZE
 #define BUCKET_SIZE 64
@@ -39,8 +40,8 @@
 #define USE_LOG_GRAD (LOG_GRAD || HALF_MODE >= 4)
 
 namespace {
-constexpr int BucketSize = BUCKET_SIZE, Stage = 128, Warps = 4, Group = WARP_GROUP;
-constexpr int ForwardThreads = TileArea / 2, PairRows = 2 * (32 / TileWidth);
+constexpr int BucketSize = BUCKET_SIZE, Warps = 4, Group = WARP_GROUP;
+constexpr int PairRows = 2 * (32 / TileWidth);
 constexpr unsigned All = 0xffffffffu;
 static_assert(BucketSize == 32 || BucketSize == 64 || BucketSize == 128);
 static_assert(Group == 1 || Group == 2 || Group == 4);
@@ -179,12 +180,16 @@ __device__ __forceinline__ float4 read_state(BucketArgs data, int slot, int loca
 #include "bucket_order.cuh"
 
 __device__ __forceinline__ Splat unpack_splat(BucketArgs data,int id,float xref,float yref);
-__global__ void bucket_forward(BucketArgs data) {
+template<int Strips> __global__ void bucket_forward(BucketArgs data, int width, int height) {
+    constexpr int Threads = TileArea / (2 * Strips), Stage = Strips == 1 ? 128 : Threads;
     Args a = data.raster;
-    const int tiles=gridDim.x*gridDim.y*gridDim.z;
-    const int linear=(blockIdx.z*gridDim.y+blockIdx.y)*gridDim.x+blockIdx.x;
+    const int tw = Strips == 1 ? gridDim.x : width, th = Strips == 1 ? gridDim.y : height;
+    const int tiles = tw * th * (Strips == 1 ? gridDim.z : a.cameras);
+    const int linear = Strips == 1 ? (blockIdx.z * th + blockIdx.y) * tw + blockIdx.x : blockIdx.x / Strips;
+    const int strip = blockIdx.x % Strips;
     const int tile=data.order?data.order[linear]:linear;
-    const int camera=tile/(gridDim.x*gridDim.y),tx=tile%gridDim.x,ty=(tile/gridDim.x)%gridDim.y;
+    const int camera=tile/(tw*th),tx=tile%tw,ty=(tile/tw)%th;
+    const int pair_row = threadIdx.y + strip * (TileHeight / (2 * Strips));
     const long long pixel_base=static_cast<long long>(camera)*a.width*a.height;
     a.out[RGB]=static_cast<float*>(a.out[RGB])+3*pixel_base;
     if constexpr (FLAGS & ReturnAlpha)
@@ -192,7 +197,7 @@ __global__ void bucket_forward(BucketArgs data) {
     a.cache[Last]=static_cast<int*>(a.cache[Last])+pixel_base;
     a.cache[Trans]=static_cast<float*>(a.cache[Trans])+pixel_base;
     a.in[Background]=static_cast<float*>(a.in[Background])+3*camera;
-    const int x=tx*TileWidth+threadIdx.x,y=ty*TileHeight+2*threadIdx.y;
+    const int x=tx*TileWidth+threadIdx.x,y=ty*TileHeight+2*pair_row;
     const int tid=threadIdx.y*TileWidth+threadIdx.x;
     const int *offsets = static_cast<const int *>(a.in[Offsets]);
     const int begin = offsets[tile], end = tile+1 == tiles ? a.count : offsets[tile+1];
@@ -207,7 +212,7 @@ __global__ void bucket_forward(BucketArgs data) {
     const __half2 lx={},ly={};
 #endif
     __shared__ Splat splats[Stage];
-    __shared__ int last_warp[ForwardThreads / 32];
+    __shared__ int last_warp[Threads / 32];
     const bool inside[2] = {x < a.width && y < a.height, x < a.width && y+1 < a.height};
     bool done[2] = {!inside[0], !inside[1]};
     int last[2] = {-1,-1};
@@ -218,23 +223,30 @@ __global__ void bucket_forward(BucketArgs data) {
     int written[2]={0,0};
 #endif
     for (int base = begin; base < end; base += Stage) {
-        if (!__syncthreads_or(!done[0] || !done[1]))
-            break;
+        if constexpr (Strips == 1) {
+            if (!__syncthreads_or(!done[0] || !done[1]))
+                break;
+        } else {
+            __syncwarp(All);
+            if (!__any_sync(All, !done[0] || !done[1]))
+                break;
+        }
         const int length = min(Stage, end-base);
-        if constexpr (ForwardThreads == Stage) {
+        if constexpr (Threads == Stage) {
             if (tid < length)
                 splats[tid] = unpack_splat(data,ids[base+tid],xref,yref);
         } else {
-            for (int i=tid;i<length;i+=ForwardThreads)
+            for (int i=tid;i<length;i+=Threads)
                 splats[i] = unpack_splat(data,ids[base+i],xref,yref);
         }
-        __syncthreads();
-        for (int chunk=0;chunk<length;chunk+=32) {
-            const int lane=tid&31, warp=tid>>5;
+        if constexpr (Strips == 1) __syncthreads();
+        else __syncwarp(All);
+        for (int chunk=0;chunk<(Strips == 1 ? length : 32);chunk+=32) {
+            const int lane=tid&31, warp=Strips == 1 ? tid>>5 : 0;
             bool hit=chunk+lane<length;
             if (hit) {
                 const Splat candidate=splats[chunk+lane];
-                const float xmin=tx*TileWidth+.5f,ymin=ty*TileHeight+PairRows*warp+.5f;
+                const float xmin=tx*TileWidth+.5f,ymin=ty*TileHeight+PairRows*(warp+strip*(Threads/32))+.5f;
                 const float dx=candidate.xy.x-fminf(fmaxf(candidate.xy.x,xmin),xmin+(TileWidth-1));
                 const float dy=candidate.xy.y-fminf(fmaxf(candidate.xy.y,ymin),ymin+(PairRows-1));
                 hit=fabsf(dx)<=candidate.support_radius.x && fabsf(dy)<=candidate.support_radius.y;
@@ -281,20 +293,21 @@ __global__ void bucket_forward(BucketArgs data) {
             }
             }
             const int j=chunk+31;
-            if (j<length && (j & (BucketSize-1)) == BucketSize-1 && base+j+1 < end) {
+            const int phase = Strips == 1 ? j : base+j-begin;
+            if (j<length && (phase & (BucketSize-1)) == BucketSize-1 && base+j+1 < end) {
                 const int slot = base_slot + (base+j-begin)/BucketSize;
 #pragma unroll
                 for (int p=0;p<2;++p)
                     if (!done[p]) {
 #if HALF_CACHE == 2
-                        write_state(data,slot,(threadIdx.y*2+p)*TileWidth+threadIdx.x,trans[p],
+                        write_state(data,slot,(pair_row*2+p)*TileWidth+threadIdx.x,trans[p],
                                     (rgb[0][p]-previous[0][p]),(rgb[1][p]-previous[1][p]),
                                     (rgb[2][p]-previous[2][p]));
 #pragma unroll
                         for (int c=0;c<3;++c) previous[c][p]=rgb[c][p];
                         ++written[p];
 #else
-                        write_state(data,slot,(threadIdx.y*2+p)*TileWidth+threadIdx.x,
+                        write_state(data,slot,(pair_row*2+p)*TileWidth+threadIdx.x,
                                     trans[p],rgb[0][p],rgb[1][p],rgb[2][p]);
 #endif
                     }
@@ -307,7 +320,7 @@ __global__ void bucket_forward(BucketArgs data) {
     // before half conversion, so small contributions are retained.
 #pragma unroll
     for (int p=0;p<2;++p) {
-        const int local=(threadIdx.y*2+p)*TileWidth+threadIdx.x;
+        const int local=(pair_row*2+p)*TileWidth+threadIdx.x;
         float remaining[3];
 #pragma unroll
         for (int c=0;c<3;++c)
@@ -334,30 +347,43 @@ __global__ void bucket_forward(BucketArgs data) {
             if constexpr (FLAGS & ReturnAlpha)
                 static_cast<float *>(a.out[Alpha])[pixel]=1.f-trans[p];
         }
-    // The ranges cover the entire overallocated task table without a memset
-    // or another device-to-host count. Empty/early-terminated buckets are -1.
-    int mx=max(last[0],last[1]);
+    if constexpr (Strips == 1) {
+        // The ranges cover the entire overallocated task table without a memset
+        // or another device-to-host count. Empty/early-terminated buckets are -1.
+        int mx=max(last[0],last[1]);
 #if PACK_HALF2_CONIC && __CUDA_ARCH__ >= 800
-    mx=__reduce_max_sync(All,mx);
+        mx=__reduce_max_sync(All,mx);
 #else
 #pragma unroll
-    for (int shift=16;shift;shift>>=1)
-        mx=max(mx,__shfl_down_sync(All,mx,shift));
+        for (int shift=16;shift;shift>>=1)
+            mx=max(mx,__shfl_down_sync(All,mx,shift));
 #endif
-    if ((tid&31)==0)
-        last_warp[tid>>5]=mx;
-    __syncthreads();
-    if constexpr (ForwardThreads == 128) {
-        mx=max(max(last_warp[0],last_warp[1]),max(last_warp[2],last_warp[3]));
-    } else {
-        mx=last_warp[0];
+        if ((tid&31)==0)
+            last_warp[tid>>5]=mx;
+        __syncthreads();
+        if constexpr (Threads == 128) {
+            mx=max(max(last_warp[0],last_warp[1]),max(last_warp[2],last_warp[3]));
+        } else {
+            mx=last_warp[0];
 #pragma unroll
-        for (int warp=1;warp<ForwardThreads/32;++warp)
-            mx=max(mx,last_warp[warp]);
+            for (int warp=1;warp<Threads/32;++warp)
+                mx=max(mx,last_warp[warp]);
+        }
+        const int first=tile+begin/BucketSize, stop=tile+1+end/BucketSize;
+        for (int i=first+tid;i<stop;i+=Threads)
+            data.tasks[i] = int64_t(begin)+int64_t(i-first)*BucketSize <= mx ? tile : -1;
+    } else {
+        int mx = max(last[0], last[1]);
+#if __CUDA_ARCH__ >= 800
+        mx = __reduce_max_sync(All, mx);
+#else
+        #pragma unroll
+        for (int shift = 16; shift; shift >>= 1)
+            mx = max(mx, __shfl_down_sync(All, mx, shift));
+#endif
+        if (tid == 0)
+            data.tasks[a.count / BucketSize + tiles + tile * Strips + strip] = mx;
     }
-    const int first=tile+begin/BucketSize, stop=tile+1+end/BucketSize;
-    for (int i=first+tid;i<stop;i+=ForwardThreads)
-        data.tasks[i] = int64_t(begin)+int64_t(i-first)*BucketSize <= mx ? tile : -1;
 }
 
 __device__ __forceinline__ float warp_sum(float value) {
@@ -763,7 +789,15 @@ extern "C" int bucket_launch(const BucketArgs *data,cudaStream_t stream,bool bac
             const auto status=cudaGetLastError();
             if (status!=cudaSuccess) return status;
         }
-        bucket_forward<<<dim3(w,h,a.cameras),dim3(TileWidth,TileHeight/2),0,stream>>>(*data);
+        if constexpr (BucketForwardStrips == 1) {
+            bucket_forward<1><<<dim3(w,h,a.cameras),dim3(TileWidth,TileHeight/2),0,stream>>>(*data, w, h);
+        } else {
+            bucket_forward<BucketForwardStrips><<<w*h*a.cameras*BucketForwardStrips,
+                dim3(TileWidth,TileHeight/(2*BucketForwardStrips)),0,stream>>>(*data, w, h);
+            const auto status = cudaGetLastError();
+            if (status != cudaSuccess) return status;
+            return launch_bucket_strip_tasks<BucketSize, false, true>(*data, w, h, stream);
+        }
     } else {
         const int tasks=a.count/BucketSize+w*h*a.cameras;
         const auto status=cudaMemsetAsync(data->counter,0,sizeof(int),stream);

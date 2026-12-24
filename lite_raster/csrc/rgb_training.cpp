@@ -62,15 +62,16 @@ Tensors forward(const Tensors &i,int degree,float weight,float lambda_l2,bool lp
     const int cameras=target.dim()==4 ? target.size(0) : 1;
     const int n=i[RowIds].numel(),w=target.size(-1),h=target.size(-2),planes=3*cameras;
     const int64_t tw=(w+TileWidth-1)/TileWidth,th=(h+TileHeight-1)/TileHeight,tiles=tw*th*cameras,slots=i[PairIds].numel()/128;
+    const int64_t task_slots = slots + tiles + (BucketForwardStrips == 4 ? 4 * tiles : 0);
     TORCH_CHECK(i[TileOffsets].numel()==tiles, "Unexpected tile offsets for RGB bucket tile shape");
-    TORCH_CHECK((slots+tiles)*4 < INT32_MAX-511, "Bucket task table exceeds CUDA indexing limits");
+    TORCH_CHECK(task_slots*4 < INT32_MAX-511, "Bucket task table exceeds CUDA indexing limits");
     auto f=xy.options(),ints=f.dtype(at::kInt);
     std::vector<int64_t> pixel_shape={1,h,w};
     if (target.dim()==4) pixel_shape.insert(pixel_shape.begin(),cameras);
     Tensor visible=at::empty(i[Radii].sizes(),f.dtype(at::kBool)),gate=at::empty(i[Radii].sizes(),f.dtype(at::kByte));
     Tensor color=at::empty(i[Dirs].sizes(),f),packed=at::empty({rows,12},f);
     Tensor image=at::empty(target.sizes(),f),last=at::empty(pixel_shape,ints),trans=at::empty(pixel_shape,f);
-    Tensor states=at::empty({slots,TileArea,4},f),tasks=at::empty({slots+tiles},ints);
+    Tensor states=at::empty({slots,TileArea,4},f),tasks=at::empty({task_slots},ints);
     Tensor order=at::empty({lpt && tiles<=32768 && i[PairIds].numel()>=64LL*tiles ? tiles : 0},ints);
     Tensor d0=at::empty_like(image),d1=at::empty_like(image),d2=at::empty_like(image);
     Tensor tiles_loss=at::empty({planes,(h+15)/16,(w+15)/16,2},f);

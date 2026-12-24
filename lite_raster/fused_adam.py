@@ -20,7 +20,8 @@ class BackwardAdam:
     colors = ("shs_dc", "shs_rest")
 
     def __init__(self, optimizers, bounds_updates, *, fused_gather=False, recompute_geometry=False,
-                 fuse_tile_count=False, sh_direction_grad=False, selective_adam=False, native_rgb=False, tile=DEFAULT_TILE):
+                 fuse_tile_count=False, sh_direction_grad=False, selective_adam=False, native_rgb=False,
+                 tile=DEFAULT_TILE, bucket_forward_strips=1):
         self.groups = {group["name"]: (opt, group) for opt in optimizers for group in opt.param_groups}
         self.bounds_updates = bounds_updates
         self._pending_geometry = self._pending_colors = None
@@ -32,6 +33,7 @@ class BackwardAdam:
         self.selective_adam = selective_adam
         self.native_rgb = native_rgb
         self.tile = tile
+        self.bucket_forward_strips = bucket_forward_strips
 
     def _queue_geometry(self, ctx, upstream, d_opacity, d_scale):
         if self._applied or self._pending_geometry is not None:
@@ -90,7 +92,7 @@ class BackwardAdam:
                 or any(g is not None for i,g in enumerate(upstream) if i not in (1,3))):
             return False
         groups, written = self._bind(self.geometry + self.colors, (*saved[12:], *params), (True,) * 6, native=True)
-        rgb_training_extension(gpu_cc(ids.device), self.tile).adam(
+        rgb_training_extension(gpu_cc(ids.device), self.tile, self.bucket_forward_strips).adam(
             [saved[3],saved[4],saved[6],saved[7],saved[8],saved[9],saved[10],*saved[12:]],
             [ids,dirs,gate,grad.contiguous()],
             [upstream[1].contiguous(),upstream[3].contiguous(),d_opacity.contiguous()],

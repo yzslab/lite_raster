@@ -61,8 +61,9 @@ class ProjectionArgs(ct.Structure):
 
 
 @functools.lru_cache(None)
-def library(source, cc, channels=0, flags=0, variant=(), *, tile=DEFAULT_TILE):
-    lib = ct.CDLL(str(compiled_path(source, cc, channels, flags, variant, tile=tile)))
+def library(source, cc, channels=0, flags=0, variant=(), *, tile=DEFAULT_TILE, forward_strips=1):
+    lib = ct.CDLL(str(compiled_path(source, cc, channels, flags, variant, tile=tile,
+                                   forward_strips=forward_strips)))
     if source in RASTER_LIBRARIES:
         lib.launch.argtypes = [ct.POINTER(Args), P, ct.c_bool]
     elif source in BUCKET_LIBRARIES:
@@ -104,6 +105,7 @@ def library(source, cc, channels=0, flags=0, variant=(), *, tile=DEFAULT_TILE):
         lib.colors.argtypes = [ct.POINTER(P), ct.c_int, ct.c_int, ct.c_int, ct.c_int, P]
         lib.colors_bf16.argtypes = lib.colors.argtypes
         lib.colors_pack.argtypes = [*lib.colors.argtypes, ct.c_bool]
+        lib.colors_pack_half2.argtypes = lib.colors_pack.argtypes
         lib.colors_adam.argtypes = [ct.POINTER(P), ct.POINTER(AdamGroup), ct.c_int, ct.c_int, ct.c_int, ct.c_int, P]
         lib.colors_adam_ex.argtypes = [*lib.colors_adam.argtypes, ct.c_bool, ct.c_bool]
         lib.stats.argtypes = [ct.POINTER(P), ct.c_int, ct.c_int, P]
