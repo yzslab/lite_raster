@@ -62,7 +62,7 @@ Tensors forward(const Tensors &i,int degree,float weight,float lambda_l2,bool lp
     const int cameras=target.dim()==4 ? target.size(0) : 1;
     const int n=i[RowIds].numel(),w=target.size(-1),h=target.size(-2),planes=3*cameras;
     const int64_t tw=(w+TileWidth-1)/TileWidth,th=(h+TileHeight-1)/TileHeight,tiles=tw*th*cameras,slots=i[PairIds].numel()/128;
-    const int64_t task_slots = slots + tiles + (BucketForwardStrips == 4 ? 4 * tiles : 0);
+    const int64_t task_slots = slots + tiles;
     TORCH_CHECK(i[TileOffsets].numel()==tiles, "Unexpected tile offsets for RGB bucket tile shape");
     TORCH_CHECK(task_slots*4 < INT32_MAX-511, "Bucket task table exceeds CUDA indexing limits");
     auto f=xy.options(),ints=f.dtype(at::kInt);

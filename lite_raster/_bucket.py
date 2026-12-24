@@ -40,8 +40,7 @@ def allocate(xy, ids, width, height, flags, channels, options, tile=DEFAULT_TILE
     tiles = ((width - 1) // tile_w + 1) * ((height - 1) // tile_h + 1) * (xy.shape[0] if xy.ndim == 3 else 1)
     slots = ids.numel() // options.size
     rgb = rgb_specialization(channels, flags)
-    strip_ends = tiles * options.forward_strips if rgb and options.forward_strips > 1 else 0
-    task_slots = slots + tiles + strip_ends
+    task_slots = slots + tiles
     if task_slots * 4 >= 2**31 - 512:
         raise ValueError("Bucket task table exceeds CUDA indexing limits")
     fields = 1 if channels > 8 else 1 + channels + bool(flags & 1) + bool(flags & 4) + 3 * bool(flags & 16)

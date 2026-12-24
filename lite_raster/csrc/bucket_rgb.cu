@@ -223,26 +223,20 @@ template<int Strips> __global__ void bucket_forward(BucketArgs data, int width, 
     int written[2]={0,0};
 #endif
     for (int base = begin; base < end; base += Stage) {
-        if constexpr (Strips == 1) {
-            if (!__syncthreads_or(!done[0] || !done[1]))
-                break;
-        } else {
-            __syncwarp(All);
-            if (!__any_sync(All, !done[0] || !done[1]))
-                break;
-        }
+        if (!__syncthreads_or(!done[0] || !done[1]))
+            break;
         const int length = min(Stage, end-base);
-        if constexpr (Threads == Stage) {
+        if constexpr (Strips == 1 && Threads == Stage) {
             if (tid < length)
                 splats[tid] = unpack_splat(data,ids[base+tid],xref,yref);
         } else {
+            // Keep the staged load loop for the one-warp split specialization.
             for (int i=tid;i<length;i+=Threads)
                 splats[i] = unpack_splat(data,ids[base+i],xref,yref);
         }
-        if constexpr (Strips == 1) __syncthreads();
-        else __syncwarp(All);
-        for (int chunk=0;chunk<(Strips == 1 ? length : 32);chunk+=32) {
-            const int lane=tid&31, warp=Strips == 1 ? tid>>5 : 0;
+        __syncthreads();
+        for (int chunk=0;chunk<length;chunk+=32) {
+            const int lane=tid&31, warp=tid>>5;
             bool hit=chunk+lane<length;
             if (hit) {
                 const Splat candidate=splats[chunk+lane];
@@ -372,17 +366,6 @@ template<int Strips> __global__ void bucket_forward(BucketArgs data, int width, 
         const int first=tile+begin/BucketSize, stop=tile+1+end/BucketSize;
         for (int i=first+tid;i<stop;i+=Threads)
             data.tasks[i] = int64_t(begin)+int64_t(i-first)*BucketSize <= mx ? tile : -1;
-    } else {
-        int mx = max(last[0], last[1]);
-#if __CUDA_ARCH__ >= 800
-        mx = __reduce_max_sync(All, mx);
-#else
-        #pragma unroll
-        for (int shift = 16; shift; shift >>= 1)
-            mx = max(mx, __shfl_down_sync(All, mx, shift));
-#endif
-        if (tid == 0)
-            data.tasks[a.count / BucketSize + tiles + tile * Strips + strip] = mx;
     }
 }
 
@@ -796,7 +779,7 @@ extern "C" int bucket_launch(const BucketArgs *data,cudaStream_t stream,bool bac
                 dim3(TileWidth,TileHeight/(2*BucketForwardStrips)),0,stream>>>(*data, w, h);
             const auto status = cudaGetLastError();
             if (status != cudaSuccess) return status;
-            return launch_bucket_strip_tasks<BucketSize, false, true>(*data, w, h, stream);
+            return launch_bucket_strip_tasks<BucketSize, false>(*data, w, h, stream);
         }
     } else {
         const int tasks=a.count/BucketSize+w*h*a.cameras;
