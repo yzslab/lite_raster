@@ -24,7 +24,7 @@ class TileIntersections(unittest.TestCase):
         self.opacity[10:15] = 0
         self.colors = torch.rand_like(self.means)
 
-    def render(self, aa, n, tile=16, *, chained=None, precise=True):
+    def render(self, aa, n, tile=16, *, chained=None, precise=True, backward="warp"):
         means, scales, quats, opacity = [t[:n].detach().requires_grad_() for t in
                                          (self.means, self.scales, self.quats, self.opacity)]
         options = dict(compensate=aa, normals=True, planes=True)
@@ -39,11 +39,11 @@ class TileIntersections(unittest.TestCase):
         if not chained:
             encoder = isect_encode_precise if precise else isect_encode
             isects = encoder(self.pre, full, alpha, tile)
-        if tile != 16:
+        if isinstance(tile, int) and tile != 16:
             return isects, (), ()
         result = rasterize(xy[0], conic[0], alpha, self.colors[:n], z[0], plane, normal, None,
                            self.pre[1][0], isects[3], isects[2], self.pre[2],
-                           Mode.EXPECTED | Mode.RADE | Mode.NORMAL | Mode.ALPHA)
+                           Mode.EXPECTED | Mode.RADE | Mode.NORMAL | Mode.ALPHA, tile_size=tile, backward_impl=backward)
         images = (result.render, result.exp_depth, result.normal, result.alpha)
         loss = sum(im.square().mean() for im in images)
         grads = torch.autograd.grad(loss, (means, scales, quats, opacity))
@@ -73,7 +73,7 @@ class TileIntersections(unittest.TestCase):
         stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(stream):
             for kind in ("precise", "bbox"):
-                for aa, n, tile in ((True, self.n, 16), (False, self.n, 16), (False, self.n, 8),
+                for aa, n, tile in ((True, self.n, 16), (False, self.n, 16), (False, self.n, 8), (True, self.n, (16, 8)),
                                     (True, 0, 16), (True, 9, 16)):
                     with self.subTest(kind=kind, aa=aa, n=n, tile=tile):
                         args = (aa, n, tile)
@@ -83,6 +83,34 @@ class TileIntersections(unittest.TestCase):
                             self.assertTrue(torch.equal(left, right))
                         for left, right in zip(expected[2], actual[2]):
                             torch.testing.assert_close(left, right, rtol=2e-4, atol=2e-6)
+
+    def test_rectangular_warp_matches_pixel(self):
+        for tile in ((16, 8), (8, 16), (8, 8)):
+            with self.subTest(tile=tile):
+                _, image, grads = self.render(True, 77, tile, backward="warp")
+                _, reference, reference_grads = self.render(True, 77, tile, backward="pixel")
+                for expected, observed in zip(reference, image):
+                    torch.testing.assert_close(observed, expected, rtol=0, atol=0)
+                for expected, observed in zip(reference_grads, grads):
+                    torch.testing.assert_close(observed, expected, rtol=5e-4, atol=5e-5)
+
+    def test_rectangular_precise_against_tile_coordinates(self):
+        full, _, _ = project(self.pre, self.means, self.scales, self.quats)
+        radii, xy, depth, conic = full[:4]
+        width, height = self.pre[2]
+        for tile_w, tile_h in ((16, 8), (8, 16)):
+            with self.subTest(tile=(tile_w, tile_h)):
+                shape = (tile_w, tile_h)
+                grid = ((width - 1) // tile_w + 1, (height - 1) // tile_h + 1)
+                tile_xy = xy / xy.new_tensor(shape)
+                tile_conic = conic * conic.new_tensor((tile_w**2, tile_w * tile_h, tile_h**2))
+                expected = isect_encode_precise(
+                    (None, None, grid), (radii, tile_xy, depth, tile_conic), self.opacity, 1,
+                )
+                for sorter in ("pairs", "packed", "two_stage", "auto"):
+                    actual = isect_encode_precise(self.pre, full, self.opacity, shape, isect_sort=sorter)
+                    for ref, result in zip(expected, actual):
+                        torch.testing.assert_close(ref, result, rtol=0, atol=0)
 
     def test_chained_precise_requires_matching_opacities(self):
         args = self.pre, self.means, self.scales, self.quats

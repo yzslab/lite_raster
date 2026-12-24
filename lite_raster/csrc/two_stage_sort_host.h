@@ -20,8 +20,8 @@ void with_scratch(const Tensor& reference, Launch launch) {
 }
 
 std::array<Tensor, 4> encode_two_stage(const ProjectionArgs& args, const Tensor& radii, const float* conics,
-                             const float* opacity, int tile, cudaStream_t stream, Tensor counts, bool omit_keys=false) {
-    const int width=(args.w-1)/tile+1, height=(args.h-1)/tile+1;
+                             const float* opacity, const std::array<int,2>& tile, cudaStream_t stream, Tensor counts, bool omit_keys=false) {
+    const int width=(args.w-1)/tile[0]+1, height=(args.h-1)/tile[1]+1;
     TORCH_CHECK(int64_t(width)*height*args.cameras <= INT_MAX, "Tile IDs exceed int32");
     TORCH_CHECK(int64_t(args.n)*args.cameras <= INT_MAX, "Projected row IDs exceed int32");
     const int tiles=width*height*args.cameras, n=args.n*args.cameras;
@@ -35,7 +35,7 @@ std::array<Tensor, 4> encode_two_stage(const ProjectionArgs& args, const Tensor&
     auto ids=at::empty({0},radii.options());
     const float2* xy=static_cast<const float2*>(args.out[1]);
     const float* depths=static_cast<const float*>(args.out[2]);
-    TilePairs pairs{opacity,counts.data_ptr<int>(),nullptr,nullptr,tile,width,height,args.n,args.sort_keys};
+    TilePairs pairs{opacity,counts.data_ptr<int>(),nullptr,nullptr,tile[0],tile[1],width,height,args.n,args.sort_keys};
     if (!n) {
         check(two_stage_offsets(nullptr,0,offsets.data_ptr<int>(),tiles,narrow,stream));
         return {counts,keys,ids,offsets};

@@ -8,6 +8,7 @@ from pathlib import Path
 
 import torch
 
+from ._tile import tile_shape
 from ._toolchain import HERE, _compiler, _publish, _version, compiled_path
 from .backend import gpu_cc
 from .intersections import _opacity
@@ -70,5 +71,5 @@ def project_encode(inputs, outputs, spec, kind, tile, alpha, adam_opacity=None, 
         raise ValueError("Omitting unused keys requires fused raw projection and automatic sorting")
     module = _extension(gpu_cc(inputs[0].device), opacity_aware_radius)
     launch = module.precise if kind == "precise" else module.bbox
-    return launch(inputs, outputs, alpha, adam_opacity, *sort, *spec, tile, 4 if omit_keys else sort_option(isect_sort),
+    return launch(inputs, outputs, alpha, adam_opacity, *sort, *spec, tile_shape(tile), 4 if omit_keys else sort_option(isect_sort),
                   raw, ids, lengths, recompute, fuse_count)

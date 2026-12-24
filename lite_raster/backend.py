@@ -4,6 +4,7 @@ import ctypes as ct
 import functools
 
 import torch
+from ._tile import DEFAULT_TILE
 from ._toolchain import HERE, RASTER_LIBRARIES, BUCKET_LIBRARIES, _compiler, compiled_path
 
 P = ct.c_void_p
@@ -46,7 +47,7 @@ class ProjectionStep(ct.Structure):
 
 class TilePairs(ct.Structure):
     _fields_ = [(name, P) for name in ("opacity", "counts", "keys", "ids")] + [
-        (name, ct.c_int) for name in ("tile_size", "width", "height", "points_per_camera")] + [("sort_keys", P)]
+        (name, ct.c_int) for name in ("tile_width_px", "tile_height_px", "width", "height", "points_per_camera")] + [("sort_keys", P)]
 
 
 class ProjectionArgs(ct.Structure):
@@ -55,14 +56,13 @@ class ProjectionArgs(ct.Structure):
         ("grads", P * 4), ("stats", P * 4),
         ("n", ct.c_int), ("width", ct.c_int), ("height", ct.c_int),
         ("eps", ct.c_float), ("radius_clip", ct.c_float), ("cameras", ct.c_int),
-        ("sort_direction", P), ("sort_keys", P), ("tile_counts", P), ("tile_size", ct.c_int),
+        ("sort_direction", P), ("sort_keys", P), ("tile_counts", P), ("tile_width_px", ct.c_int), ("tile_height_px", ct.c_int),
     ]
 
 
 @functools.lru_cache(None)
-def library(source, cc, channels=0, flags=0, variant=()):
-    lib = ct.CDLL(str(compiled_path(source, cc, channels, flags, variant) if variant else
-                      compiled_path(source, cc, channels, flags)))
+def library(source, cc, channels=0, flags=0, variant=(), *, tile=DEFAULT_TILE):
+    lib = ct.CDLL(str(compiled_path(source, cc, channels, flags, variant, tile=tile)))
     if source in RASTER_LIBRARIES:
         lib.launch.argtypes = [ct.POINTER(Args), P, ct.c_bool]
     elif source in BUCKET_LIBRARIES:

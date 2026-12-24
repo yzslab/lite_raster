@@ -3,11 +3,12 @@
 import torch
 
 from ._batch import broadcast, check_batch
+from ._tile import raster_tile_shape
 from .backend import check_launch, gpu_cc, library, pointer
 
 
 @torch.no_grad()
-def accumulate_rgb_removal(xy, conics, opacities, colors, offsets, ids, image, rows, scores, image_size, phase):
+def accumulate_rgb_removal(xy, conics, opacities, colors, offsets, ids, image, rows, scores, image_size, phase, *, tile_size=16):
     """Add removal scores for one phase of a 4×4 pixel grid into model rows."""
     w, h = image_size
     if xy.ndim not in (2, 3):
@@ -18,7 +19,8 @@ def accumulate_rgb_removal(xy, conics, opacities, colors, offsets, ids, image, r
     if prefix:
         opacities = broadcast(opacities, b, (n,)).contiguous()
         colors = broadcast(colors, b, (n,3)).contiguous()
-    tiles = ((h + 15) // 16) * ((w + 15) // 16)
+    tile = raster_tile_shape(tile_size)
+    tiles = ((h - 1) // tile[1] + 1) * ((w - 1) // tile[0] + 1)
     if not xy.is_cuda or w <= 0 or h <= 0 or not 0 <= phase < 16:
         raise ValueError("RGB removal scores require CUDA and a valid image size and sampling phase.")
     for tensor, size, dtype in (
@@ -39,6 +41,6 @@ def accumulate_rgb_removal(xy, conics, opacities, colors, offsets, ids, image, r
         return
     with torch.cuda.device(xy.device):
         stream = torch.cuda.current_stream(xy.device).cuda_stream
-        lib = library("rgb_removal", gpu_cc(xy.device))
+        lib = library("rgb_removal", gpu_cc(xy.device), tile=tile)
         inputs = (xy, conics, opacities, colors, offsets, ids, image, rows, scores)
         check_launch(lib.rgb_removal(*(pointer(t) for t in inputs), w, h, ids.numel(), phase, b, n, stream))

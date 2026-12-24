@@ -28,11 +28,11 @@ template<bool Precise, class Writer>
 __device__ int enumerate(TilePairs p, int i, float2 xy, int radius, const float *conic, Writer &writer) {
     if constexpr (Precise)
         return precise_tiles(xy, conic[3*i], conic[3*i+1], conic[3*i+2], p.opacity[i],
-                             p.tile_size, p.width, p.height, writer);
-    float r = float(radius) / p.tile_size;
-    float x = xy.x / p.tile_size, y = xy.y / p.tile_size;
-    int x0 = max(0, min(p.width, __float2int_rd(x-r))), x1 = max(0, min(p.width, __float2int_ru(x+r)));
-    int y0 = max(0, min(p.height, __float2int_rd(y-r))), y1 = max(0, min(p.height, __float2int_ru(y+r)));
+                             p.tile_width_px, p.tile_height_px, p.width, p.height, writer);
+    const float rx = float(radius) / p.tile_width_px, ry = float(radius) / p.tile_height_px;
+    const float x = xy.x / p.tile_width_px, y = xy.y / p.tile_height_px;
+    int x0 = max(0, min(p.width, __float2int_rd(x - rx))), x1 = max(0, min(p.width, __float2int_ru(x + rx)));
+    int y0 = max(0, min(p.height, __float2int_rd(y - ry))), y1 = max(0, min(p.height, __float2int_ru(y + ry)));
     if constexpr (!std::is_same_v<Writer, CountSpans>)
         for (int row = y0; row < y1; ++row) writer.span(row, x0, x1, true);
     return (x1-x0)*(y1-y0);

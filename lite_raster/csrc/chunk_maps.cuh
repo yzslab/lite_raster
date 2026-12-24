@@ -18,6 +18,7 @@ template <int D, int F, bool Abs, bool Moments, bool MaxT, bool Weight, int Slot
     static constexpr bool plane_depth = depth && (F & Rade);
     static constexpr bool normal = F & Normal;
     static constexpr bool wide = D > 8;
+    static constexpr int WeightSlots = wide ? Slots / 32 : 1;
 
     struct Pixels {
         float trans[Slots], suffix[Slots];
@@ -96,7 +97,7 @@ template <int D, int F, bool Abs, bool Moments, bool MaxT, bool Weight, int Slot
     float2 xy = {}, absolute = {};
     float3 conic = {}, dz_sum = {}, dn_sum = {};
     float opacity = 0.f, stats[6] = {};
-    float colors[D && !wide ? D : 1] = {}, weights[wide ? Chunks : 1] = {};
+    float colors[D && !wide ? D : 1] = {}, weights[WeightSlots] = {};
     BlendStats<MaxT, Weight> blend_stats;
 
     __device__ bool visit(const Args &a, Pixels &p, const SplatData &s, int k, int idx, float dx, float dy, float3 depth_data = {}, float3 normal_data = {}, float inverse_data = 0.f) {
@@ -267,7 +268,7 @@ template <int D, int F, bool Abs, bool Moments, bool MaxT, bool Weight, int Slot
                 // Replay visits each of this lane's eight pixels at most once per splat.
                 // Retain weights instead of one register or shared-memory plane per channel.
                 grad = 0.f;
-                for (int chunk = 0; chunk < Chunks; ++chunk) {
+                for (int chunk = 0; chunk < WeightSlots; ++chunk) {
                     if (weights[chunk] != 0.f) {
                         int pixel = p.image_index[32 * chunk + threadIdx.x];
                         grad += weights[chunk] * static_cast<const float *>(a.dout[RGB])[c * (a.width * a.height) + pixel];

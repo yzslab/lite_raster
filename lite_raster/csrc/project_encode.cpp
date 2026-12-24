@@ -18,13 +18,13 @@ void check(int status) {
 }
 
 std::array<Tensor, 4> encode_native(const ProjectionArgs& args, const Tensor& radii, const float* conics,
-                             const float* opacity, int tile, cudaStream_t stream,
+                             const float* opacity, const std::array<int,2>& tile, cudaStream_t stream,
                              Tensor counts = {}, Tensor ends = {}, int64_t length = 0) {
-    int width = (args.w - 1) / tile + 1, height = (args.h - 1) / tile + 1;
+    int width = (args.w - 1) / tile[0] + 1, height = (args.h - 1) / tile[1] + 1;
     TORCH_CHECK(int64_t(width) * height * args.cameras <= INT_MAX, "Tile IDs exceed int32");
     const bool have_counts = counts.defined();
     if (!have_counts) counts = at::empty_like(radii);
-    TilePairs pairs{opacity, counts.data_ptr<int>(), nullptr, nullptr, tile, width, height, args.n, args.sort_keys};
+    TilePairs pairs{opacity, counts.data_ptr<int>(), nullptr, nullptr, tile[0], tile[1], width, height, args.n, args.sort_keys};
     auto intersect = [&](const int64_t* end_ptr) {
         check(intersect_tiles(&pairs, args.cameras * args.n, static_cast<const float2*>(args.out[1]), radii.data_ptr<int>(),
                               static_cast<const float*>(args.out[2]), conics, end_ptr, stream));
@@ -69,7 +69,7 @@ std::array<Tensor, 4> encode_native(const ProjectionArgs& args, const Tensor& ra
 #include "packed_sort_host.h"
 
 std::array<Tensor, 4> encode(const ProjectionArgs &args, const Tensor &radii, const float *conics,
-                             const float *opacity, int tile, cudaStream_t stream, int sort_impl, Tensor counts = {}) {
+                             const float *opacity, const std::array<int,2>& tile, cudaStream_t stream, int sort_impl, Tensor counts = {}) {
     const bool omit_keys = sort_impl == 4;
     if (sort_impl == 3 || omit_keys)
         sort_impl = args.cameras > 1 && int64_t(args.n)*args.cameras >= 2000000 ? 2 : 1;
@@ -81,7 +81,7 @@ std::array<Tensor, 4> encode(const ProjectionArgs &args, const Tensor &radii, co
 
 std::array<Tensor, 4> binning(const Tensor &radii, const Tensor &xy, const Tensor &depths,
                              const OptionalTensor &conics, const OptionalTensor &opacity,
-                             const OptionalTensor &sort_keys, int w, int h, int tile, int sort_impl) {
+                             const OptionalTensor &sort_keys, int w, int h, const std::array<int,2>& tile, int sort_impl) {
     c10::cuda::CUDAGuard guard(radii.device());
     ProjectionArgs args{};
     args.w = w; args.h = h; args.n = radii.size(1); args.cameras = radii.size(0);
@@ -96,12 +96,12 @@ template<bool Precise>
 std::array<Tensor, 4> project_encode(const std::array<Tensor, 6>& inputs, const std::array<OptionalTensor, 10>& out,
                                     const OptionalTensor& alpha, const OptionalTensor& adam_opacity,
                                     const OptionalTensor& sort_direction, const OptionalTensor& sort_keys,
-                                    int w, int h, float eps, float clip, int mode, int tile, int sort_impl,
+                                    int w, int h, float eps, float clip, int mode, const std::array<int,2>& tile, int sort_impl,
                                     const std::optional<std::array<Tensor,4>> &raw, const OptionalTensor &ids,
                                     const OptionalTensor &lengths, bool recompute, bool fuse_count) {
     c10::cuda::CUDAGuard guard(inputs[0].device());
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
-    TORCH_CHECK(inputs[0].size(0) <= INT_MAX && w > 0 && h > 0 && tile > 0, "Invalid projection dimensions");
+    TORCH_CHECK(inputs[0].size(0) <= INT_MAX && w > 0 && h > 0 && tile[0] > 0 && tile[1] > 0, "Invalid projection dimensions");
     ProjectionArgs args{};
     args.mean = inputs[0].data_ptr<float>();
     args.scale = inputs[1].data_ptr<float>();
@@ -126,7 +126,8 @@ std::array<Tensor, 4> project_encode(const std::array<Tensor, 6>& inputs, const 
     if constexpr (Precise) if (adam_opacity && fuse_count) {
         counts = at::empty_like(*out[0]);
         args.tile_counts = counts.data_ptr<int>();
-        args.tile_size = tile;
+        args.tile_width_px = tile[0];
+        args.tile_height_px = tile[1];
     }
     if (adam_opacity) {
         ProjectionStep step{};

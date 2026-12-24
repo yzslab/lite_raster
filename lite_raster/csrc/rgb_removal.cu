@@ -1,4 +1,5 @@
 #include <cuda_runtime.h>
+#include "raster_args.cuh"
 
 __global__ void rgb_removal_kernel(const float2* centers, const float3* conics, const float* opacities,
                                   const float3* colors, const int* offsets, const int* ids,
@@ -9,9 +10,9 @@ __global__ void rgb_removal_kernel(const float2* centers, const float3* conics, 
     if (x >= width || y >= height)
         return;
 
-    const int tiles_x = (width + 15) / 16;
-    const int tiles = tiles_x * ((height + 15) / 16);
-    const int tile = blockIdx.z * tiles + (y / 16) * tiles_x + x / 16;
+    const int tiles_x = (width + TileWidth - 1) / TileWidth;
+    const int tiles = tiles_x * ((height + TileHeight - 1) / TileHeight);
+    const int tile = blockIdx.z * tiles + (y / TileHeight) * tiles_x + x / TileWidth;
     image += static_cast<long long>(blockIdx.z) * 3 * width * height;
     const int end = tile + 1 == gridDim.z * tiles ? pairs : offsets[tile + 1];
     const int pixel = y * width + x;

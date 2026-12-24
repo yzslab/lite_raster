@@ -13,7 +13,7 @@
 namespace {
 constexpr int D = CHANNELS;
 constexpr int F = FLAGS & ((1 << 11) - 1);
-constexpr int Tile = 16, Area = 256, Chunks = 8, Warps = 4, BucketSize = BUCKET_SIZE;
+constexpr int Area = TileArea, Warps = 4, BucketSize = BUCKET_SIZE;
 constexpr unsigned All = 0xffffffffu;
 constexpr bool Inv = F & Inverse, Exp = F & Expected, Med = F & Median, NrmOut = F & Normal;
 constexpr bool HardInv = F & Hard, HardDepthOut = F & HardDepth, HardBlend = HardInv || HardDepthOut || (F & ReturnHardAlpha);
@@ -28,7 +28,9 @@ constexpr bool Wide = D > 8;
 constexpr int HardFields = HardInv + HardDepthOut;
 constexpr int HardState = Wide ? 1 : 1 + Features;
 constexpr int StateWidth = HardState + (HardBlend ? 1 + HardFields : 0);
-constexpr int Regions = Wide ? 4 : 2, PixelsPerLane = 8 / Regions;
+constexpr int RegionArea = Wide ? 64 : 128;
+constexpr int Regions = Area > RegionArea ? Area / RegionArea : 1;
+constexpr int PixelsPerLane = Area / (32 * Regions);
 constexpr bool MaxT = FLAGS & MaxTransmittance, Weight = FLAGS & BlendWeight;
 constexpr bool Moments = FLAGS & (1 << 13), Candidate = FLAGS & (1 << 14);
 static_assert(BucketSize == 32 || BucketSize == 64 || BucketSize == 128);
@@ -82,8 +84,8 @@ __global__ void forward(BucketArgs data) {
     const int tile = data.order ? data.order[linear] : linear;
     const int camera = tile / (tw * th), tx = tile % tw, ty = (tile / tw) % th;
     bucket_camera_images<D>(a, camera);
-    const int local = threadIdx.y * Tile + threadIdx.x;
-    const int x = tx * Tile + threadIdx.x, y = ty * Tile + threadIdx.y;
+    const int local = threadIdx.y * TileWidth + threadIdx.x;
+    const int x = tx * TileWidth + threadIdx.x, y = ty * TileHeight + threadIdx.y;
     const int pixel = y * a.width + x, area = a.width * a.height;
     const bool inside = x < a.width && y < a.height;
     const auto *offsets = static_cast<const int *>(a.in[Offsets]);
@@ -114,9 +116,9 @@ __global__ void forward(BucketArgs data) {
             bool region_hit = chunk + lane < length;
             if (region_hit) {
                 const StagedSplat candidate = splats[chunk + lane];
-                const float xmin = tx * Tile + .5f, ymin = ty * Tile + 2 * warp + .5f;
-                const float dx = candidate.s.xy.x - fminf(fmaxf(candidate.s.xy.x, xmin), xmin + 15.f);
-                const float dy = candidate.s.xy.y - fminf(fmaxf(candidate.s.xy.y, ymin), ymin + 1.f);
+                const float xmin = tx * TileWidth + .5f, ymin = ty * TileHeight + (32 / TileWidth) * warp + .5f;
+                const float dx = candidate.s.xy.x - fminf(fmaxf(candidate.s.xy.x, xmin), xmin + (TileWidth - 1));
+                const float dy = candidate.s.xy.y - fminf(fmaxf(candidate.s.xy.y, ymin), ymin + (32 / TileWidth - 1));
                 region_hit = fabsf(dx) <= candidate.radius.x && fabsf(dy) <= candidate.radius.y;
             }
             unsigned hits = __ballot_sync(All, region_hit);
@@ -298,14 +300,14 @@ __global__ void forward(BucketArgs data) {
 
 template<bool Enabled=Wide> __global__ void wide_suffix(BucketArgs data) {
     if constexpr (Enabled) {
-        using Replay=MapReplay<D,F & ~(Hard | HardDepth | ReturnHardAlpha),false,false,false,false>;
+        using Replay=MapReplay<D,F & ~(Hard | HardDepth | ReturnHardAlpha),false,false,false,false,Area>;
         __shared__ typename Replay::Pixels pixels;
         __shared__ SplatData splats[Area];
         Args a=data.raster;
         const int tile=(blockIdx.z*gridDim.y+blockIdx.y)*gridDim.x+blockIdx.x;
         const int tiles=gridDim.x*gridDim.y*gridDim.z;
         bucket_camera_images<D>(a,blockIdx.z);
-        const int local=threadIdx.y*Tile+threadIdx.x, x=blockIdx.x*Tile+threadIdx.x,y=blockIdx.y*Tile+threadIdx.y;
+        const int local=threadIdx.y*TileWidth+threadIdx.x, x=blockIdx.x*TileWidth+threadIdx.x,y=blockIdx.y*TileHeight+threadIdx.y;
         const bool inside=x<a.width && y<a.height;
         const int pixel=y*a.width+x,area=a.width*a.height;
         const auto *offsets=static_cast<const int*>(a.in[Offsets]), *ids=static_cast<const int*>(a.in[Ids]);
@@ -453,7 +455,7 @@ __device__ __forceinline__ void flush_maps(Args &a, Replay &r, const typename Re
 
 template<bool Abs>
 __global__ void backward(BucketArgs data, int tasks, int tw, int th) {
-    using Replay = MapReplay<D, F, Abs, Moments, MaxT, Weight, Wide ? 256 : PixelsPerLane, true, true>;
+    using Replay = MapReplay<D, F, Abs, Moments, MaxT, Weight, Wide ? Warps * PixelsPerLane * 32 : PixelsPerLane, true, true>;
     typename Replay::Pixels private_pixels;
     __shared__ typename Replay::Pixels shared_pixels;
     typename Replay::Pixels &pixels = Wide ? shared_pixels : private_pixels;
@@ -469,7 +471,7 @@ __global__ void backward(BucketArgs data, int tasks, int tw, int th) {
         if (tile < 0) continue;
         Args a = data.raster;
         bucket_camera_images<D>(a, tile / nt);
-        const int x0 = (tile % tw) * Tile, y0 = ((tile / tw) % th) * Tile;
+        const int x0 = (tile % tw) * TileWidth, y0 = ((tile / tw) % th) * TileHeight;
         const int tile_begin = offsets[tile], tile_end = tile + 1 == nt * a.cameras ? a.count : offsets[tile + 1];
         const int group = task - tile - tile_begin / BucketSize;
         const int begin = tile_begin + group * BucketSize, end = min(begin + BucketSize, tile_end);
@@ -478,7 +480,7 @@ __global__ void backward(BucketArgs data, int tasks, int tw, int th) {
         #pragma unroll
         for (int p = 0; p < PixelsPerLane; ++p) {
             const int local = (region * PixelsPerLane + p) * 32 + lane, k = Wide ? (warp * PixelsPerLane + p) * 32 + lane : p;
-            const int x = x0 + local % Tile, y = y0 + local / Tile;
+            const int x = x0 + local % TileWidth, y = y0 + local / TileWidth;
             last[p] = -1;
             if (x >= a.width || y >= a.height) continue;
             const int soft_last = NeedSoft ? static_cast<const int *>(a.cache[Last])[y * a.width + x] : -1;
@@ -532,9 +534,9 @@ __global__ void backward(BucketArgs data, int tasks, int tw, int th) {
                 const StagedSplat item = load_staged(a, ids[start - lane]);
                 staged[warp][lane] = item;
                 const float2 radius = item.radius;
-                const float ylo = y0 + region * (Tile / Regions) + .5f;
-                const float dx = item.s.xy.x - fminf(fmaxf(item.s.xy.x, x0 + .5f), x0 + 15.5f);
-                const float dy = item.s.xy.y - fminf(fmaxf(item.s.xy.y, ylo), ylo + Tile / Regions - 1.f);
+                const float ylo = y0 + region * (TileHeight / Regions) + .5f;
+                const float dx = item.s.xy.x - fminf(fmaxf(item.s.xy.x, x0 + .5f), x0 + TileWidth - .5f);
+                const float dy = item.s.xy.y - fminf(fmaxf(item.s.xy.y, ylo), ylo + TileHeight / Regions - 1.f);
                 region_hit = fabsf(dx) <= radius.x && fabsf(dy) <= radius.y;
             }
             const unsigned hits = __ballot_sync(All, region_hit);
@@ -550,8 +552,8 @@ __global__ void backward(BucketArgs data, int tasks, int tw, int th) {
                 for (int p = 0; p < PixelsPerLane; ++p) {
                     if (last[p] < idx) continue;
                     const int local = (region * PixelsPerLane + p) * 32 + lane, k = Wide ? (warp * PixelsPerLane + p) * 32 + lane : p;
-                    const float dx = s.xy.x - (x0 + local % Tile + .5f);
-                    const float dy = s.xy.y - (y0 + local / Tile + .5f);
+                    const float dx = s.xy.x - (x0 + local % TileWidth + .5f);
+                    const float dy = s.xy.y - (y0 + local / TileWidth + .5f);
                     if (fabsf(dx) > item.radius.x || fabsf(dy) > item.radius.y) continue;
                     visited |= replay.visit(a, pixels, s, k, idx, dx, dy, item.depth, item.normal, item.inverse_depth);
                 }
@@ -582,7 +584,7 @@ __global__ void background_backward(Args a) {
 
 extern "C" int bucket_launch(const BucketArgs *data, cudaStream_t stream, bool back) {
     const Args &a = data->raster;
-    const int w = (a.width + 15) / 16, h = (a.height + 15) / 16;
+    const int w = (a.width + TileWidth - 1) / TileWidth, h = (a.height + TileHeight - 1) / TileHeight;
     if (!back) {
         if (data->order) {
             order_tiles<<<1, 1024, 0, stream>>>(static_cast<const int *>(a.in[Offsets]), data->order,
@@ -590,10 +592,10 @@ extern "C" int bucket_launch(const BucketArgs *data, cudaStream_t stream, bool b
             const auto err = cudaGetLastError();
             if (err != cudaSuccess) return err;
         }
-        forward<<<dim3(w, h, a.cameras), dim3(16, 16), 0, stream>>>(*data);
+        forward<<<dim3(w, h, a.cameras), dim3(TileWidth, TileHeight), 0, stream>>>(*data);
     } else {
         if constexpr (Wide) {
-            wide_suffix<<<dim3(w,h,a.cameras),dim3(16,16),0,stream>>>(*data);
+            wide_suffix<<<dim3(w,h,a.cameras),dim3(TileWidth,TileHeight),0,stream>>>(*data);
             const auto err=cudaGetLastError();
             if (err!=cudaSuccess) return err;
         }

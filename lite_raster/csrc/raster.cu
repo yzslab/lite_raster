@@ -20,7 +20,7 @@ template <int D, int F, bool Back> __global__ void raster(Args a) {
                    median = F & Median, normal = F & Normal, rade = F & Rade;
     constexpr bool hard = hardInverse || hardZ || (F & ReturnHardAlpha);
     constexpr bool depth = inv || hardInverse || hardZ || expz || median;
-    const int x = blockIdx.x * 16 + threadIdx.x, y = blockIdx.y * 16 + threadIdx.y;
+    const int x = blockIdx.x * TileWidth + threadIdx.x, y = blockIdx.y * TileHeight + threadIdx.y;
     const int pixel = y * a.width + x, tile = (blockIdx.z * gridDim.y + blockIdx.y) * gridDim.x + blockIdx.x;
     const int area = a.width * a.height;
     const bool inside = x < a.width && y < a.height;
@@ -92,17 +92,17 @@ template <int D, int F, bool Back> __global__ void raster(Args a) {
             }
         }
     // Cache the frequently accessed conic and mean once per tile batch.
-    __shared__ float4 shape[256];
-    __shared__ float2 centers[256];
-    __shared__ int batchIds[256];
-    int lane = threadIdx.y * 16 + threadIdx.x;
-    for (int batch = 0; batch < end - begin; batch += 256) {
+    __shared__ float4 shape[TileArea];
+    __shared__ float2 centers[TileArea];
+    __shared__ int batchIds[TileArea];
+    int lane = threadIdx.y * TileWidth + threadIdx.x;
+    for (int batch = 0; batch < end - begin; batch += TileArea) {
         if constexpr (!Back) {
             if (__syncthreads_count(!done) == 0)
                 break;
         } else
             __syncthreads();
-        int length = min(256, end - begin - batch);
+        int length = min(TileArea, end - begin - batch);
         int start = Back ? end - 1 - batch : begin + batch;
         if (lane < length) {
             int g = ids[start + (Back ? -lane : lane)];
@@ -321,7 +321,7 @@ template <int D, int F, bool Back> __global__ void raster(Args a) {
         }
 }
 extern "C" int launch(Args *args, cudaStream_t stream, bool backward) {
-    dim3 blocks((args->width + 15) / 16, (args->height + 15) / 16, args->cameras), threads(16, 16);
+    dim3 blocks((args->width + TileWidth - 1) / TileWidth, (args->height + TileHeight - 1) / TileHeight, args->cameras), threads(TileWidth, TileHeight);
     if (backward)
         raster<CHANNELS, FLAGS, true><<<blocks, threads, 0, stream>>>(*args);
     else

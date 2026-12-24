@@ -33,10 +33,11 @@ __device__ inline uint32_t accutile_process_tiles(
     float A, float B, float C, float disc, float t, float2 p,
     float2 bbox_min, float2 bbox_max, float2 bbox_argmin, float2 bbox_argmax,
     int2 rect_min, int2 rect_max,
-    uint32_t tile_size, uint32_t tile_width, bool isY,
+    uint32_t tile_w, uint32_t tile_h, bool isY,
     Writer &writer
 ) {
-    float BLOCK = (float)tile_size;
+    const float step_u = isY ? tile_h : tile_w;
+    const float step_v = isY ? tile_w : tile_h;
 
     if (isY) {
         rect_min    = {rect_min.y, rect_min.x};
@@ -54,7 +55,7 @@ __device__ inline uint32_t accutile_process_tiles(
 
     intersect_max_line = {bbox_max.y, bbox_min.y};
 
-    min_line = rect_min.x * BLOCK;
+    min_line = rect_min.x * step_u;
     if (bbox_min.x <= min_line) {
         intersect_min_line = accutile_ellipse_intersection(A, B, C, disc, t, p, isY, min_line);
     } else {
@@ -63,7 +64,7 @@ __device__ inline uint32_t accutile_process_tiles(
 
 #pragma unroll 1
     for (int u = rect_min.x; u < rect_max.x; ++u) {
-        max_line = min_line + BLOCK;
+        max_line = min_line + step_u;
         if (max_line <= bbox_max.x) {
             intersect_max_line = accutile_ellipse_intersection(A, B, C, disc, t, p, isY, max_line);
         }
@@ -80,8 +81,8 @@ __device__ inline uint32_t accutile_process_tiles(
             ellipse_max = max(intersect_min_line.y, intersect_max_line.y);
         }
 
-        int min_tile_v = max(rect_min.y, min(rect_max.y, (int)(ellipse_min / BLOCK)));
-        int max_tile_v = min(rect_max.y, max(rect_min.y, (int)(ellipse_max / BLOCK + 1)));
+        int min_tile_v = max(rect_min.y, min(rect_max.y, (int)(ellipse_min / step_v)));
+        int max_tile_v = min(rect_max.y, max(rect_min.y, (int)(ellipse_max / step_v + 1)));
 
         tiles_count += max(0, max_tile_v - min_tile_v);
 
@@ -95,7 +96,7 @@ __device__ inline uint32_t accutile_process_tiles(
 
 template<class Writer>
 __device__ inline int precise_tiles(float2 mean2d, float A, float B, float C, float opacity,
-                                    int tile_size, int tile_width, int tile_height, Writer &writer) {
+                                    int tile_w, int tile_h, int tile_width, int tile_height, Writer &writer) {
     // Calculate discriminant
     float disc = B * B - A * C;
 
@@ -125,14 +126,13 @@ __device__ inline int precise_tiles(float2 mean2d, float A, float B, float C, fl
     };
 
     // Rectangular tile extent of ellipse
-    float tile_size_f = (float)tile_size;
     int2 rect_min = {
-        max(0, min((int)tile_width, (int)(bbox_min.x / tile_size_f))),
-        max(0, min((int)tile_height, (int)(bbox_min.y / tile_size_f)))
+        max(0, min((int)tile_width, (int)(bbox_min.x / (float)tile_w))),
+        max(0, min((int)tile_height, (int)(bbox_min.y / (float)tile_h)))
     };
     int2 rect_max = {
-        max(0, min((int)tile_width, (int)(bbox_max.x / tile_size_f + 1.f))),
-        max(0, min((int)tile_height, (int)(bbox_max.y / tile_size_f + 1.f)))
+        max(0, min((int)tile_width, (int)(bbox_max.x / (float)tile_w + 1.f))),
+        max(0, min((int)tile_height, (int)(bbox_max.y / (float)tile_h + 1.f)))
     };
 
     int y_span = rect_max.y - rect_min.y;
@@ -147,7 +147,7 @@ __device__ inline int precise_tiles(float2 mean2d, float A, float B, float C, fl
 
     return accutile_process_tiles(A, B, C, disc, t, mean2d,
         bbox_min, bbox_max, bbox_argmin, bbox_argmax, rect_min, rect_max,
-        tile_size, tile_width, isY, writer);
+        tile_w, tile_h, isY, writer);
 }
 
 }  // namespace lite_raster

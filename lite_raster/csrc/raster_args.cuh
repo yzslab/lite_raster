@@ -1,5 +1,15 @@
 #pragma once
 
+#ifndef LR_TILE_W
+#define LR_TILE_W 16
+#endif
+#ifndef LR_TILE_H
+#define LR_TILE_H 16
+#endif
+
+constexpr int TileWidth = LR_TILE_W, TileHeight = LR_TILE_H;
+constexpr int TileArea = TileWidth * TileHeight;
+
 enum Feature {
     Inverse = 1, Hard = 2, Expected = 4, Median = 8, Normal = 16, Rade = 32, HardDepth = 64,
     ReturnAlpha = 128, ReturnHardAlpha = 256, ReturnHit = 512, RawNormal = 1024

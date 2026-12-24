@@ -1,4 +1,4 @@
-// FP32 backward using eight 8x4 pixel chunks per 16x16 tile. The last contributor
+// FP32 backward using 8x4 pixel chunks within each tile. The last contributor
 // and transmittance allow back-to-front replay without per-splat checkpoints.
 #include <cuda/atomic>
 #include <cuda_runtime.h>
@@ -9,7 +9,7 @@
 namespace {
 constexpr unsigned All = 0xffffffffu;
 constexpr int Batch = 32;
-constexpr int Chunks = 8;
+constexpr int ChunksAcross = TileWidth / 8, Chunks = TileArea / 32;
 constexpr int Warps = 4;
 constexpr int ImageFlags = FLAGS & ~(MaxTransmittance | BlendWeight);
 
@@ -17,7 +17,7 @@ constexpr int ImageFlags = FLAGS & ~(MaxTransmittance | BlendWeight);
 
 template <typename Pixels> struct Tile {
     Pixels pixels;
-    int last[256], last_chunk[Chunks], ticket[Chunks];
+    int last[TileArea], last_chunk[Chunks], ticket[Chunks];
     unsigned hits[Chunks];
     SplatData splats[Batch];
 };
@@ -180,12 +180,12 @@ template <typename Replay> __global__ void backward(Args a) {
     camera_images<CHANNELS>(a);
     __shared__ Tile<typename Replay::Pixels> tile;
     int lane = threadIdx.x, warp = threadIdx.y;
-    int x0 = blockIdx.x * 16, y0 = blockIdx.y * 16;
+    int x0 = blockIdx.x * TileWidth, y0 = blockIdx.y * TileHeight;
     int tile_index = (blockIdx.z * gridDim.y + blockIdx.y) * gridDim.x + blockIdx.x;
     int begin = static_cast<const int *>(a.in[Offsets])[tile_index];
     for (int chunk = warp; chunk < Chunks; chunk += Warps) {
         int slot = chunk * 32 + lane;
-        int x = x0 + (chunk % 2) * 8 + lane % 8, y = y0 + (chunk / 2) * 4 + lane / 8;
+        int x = x0 + (chunk % ChunksAcross) * 8 + lane % 8, y = y0 + (chunk / ChunksAcross) * 4 + lane / 8;
         int last = -1;
         if (x < a.width && y < a.height) {
             last = Replay::initialize(a, tile.pixels, slot, x, y);
@@ -219,8 +219,8 @@ template <typename Replay> __global__ void backward(Args a) {
                 const SplatData &s = tile.splats[lane];
                 // Hard blending ignores the learned opacity.
                 const float opacity_bound = Replay::hard ? fmaxf(1.f, s.opacity) : s.opacity;
-                hit = intersects(s, opacity_bound, x0 + .5f + (chunk % 2) * 8,
-                                 y0 + .5f + (chunk / 2) * 4);
+                hit = intersects(s, opacity_bound, x0 + .5f + (chunk % ChunksAcross) * 8,
+                                 y0 + .5f + (chunk / ChunksAcross) * 4);
             }
             unsigned hits = __ballot_sync(All, hit);
             if (lane == 0) {
@@ -248,8 +248,8 @@ template <typename Replay> __global__ void backward(Args a) {
                 __syncwarp();
                 int k = 32 * chunk + lane;
                 if (start - i <= tile.last[k]) {
-                    float dx = s.xy.x - (x0 + (chunk % 2) * 8 + lane % 8 + .5f);
-                    float dy = s.xy.y - (y0 + (chunk / 2) * 4 + lane / 8 + .5f);
+                    float dx = s.xy.x - (x0 + (chunk % ChunksAcross) * 8 + lane % 8 + .5f);
+                    float dy = s.xy.y - (y0 + (chunk / ChunksAcross) * 4 + lane / 8 + .5f);
                     replay.visit(a, tile.pixels, s, k, start - i, dx, dy);
                 }
                 __syncwarp();
@@ -267,10 +267,10 @@ template <typename Replay> __global__ void backward(Args a) {
 template <bool Abs, bool Moments, bool MaxT = (FLAGS & MaxTransmittance) != 0,
           bool Weight = (FLAGS & BlendWeight) != 0>
 using Replay = std::conditional_t<CHANNELS == 3 && ImageFlags == 0, RgbReplay<Abs, Moments, MaxT, Weight>,
-                                  MapReplay<CHANNELS, ImageFlags, Abs, Moments, MaxT, Weight>>;
+                                  MapReplay<CHANNELS, ImageFlags, Abs, Moments, MaxT, Weight, TileArea>>;
 
 template <bool Moments> void launch_chunks(const Args *a, cudaStream_t stream) {
-    dim3 grid((a->width + 15) / 16, (a->height + 15) / 16, a->cameras), block(32, Warps);
+    dim3 grid((a->width + TileWidth - 1) / TileWidth, (a->height + TileHeight - 1) / TileHeight, a->cameras), block(32, Warps);
     if (a->absgrad)
         backward<Replay<true, Moments>><<<grid, block, 0, stream>>>(*a);
     else

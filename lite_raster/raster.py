@@ -5,6 +5,7 @@ from typing import NamedTuple
 import torch
 
 from ._batch import broadcast, check_batch
+from ._tile import DEFAULT_TILE, raster_tile_shape
 from . import _bucket
 from ._toolchain import CHUNK_BLEND_WEIGHT, CHUNK_MAX_TRANSMITTANCE
 from .backend import Args, P, check_launch, gpu_cc, library, pointer
@@ -48,6 +49,7 @@ def _run(inputs, outputs, cache, spec, upstream=(), grads=(), absolute=None, mom
          max_transmittance=None, blend_weight=None):
     width, height, flags, backward_impl, *extra = spec
     bucket_options = extra[0] if extra else _bucket.BucketOptions()
+    tile = extra[2] if len(extra) > 2 else DEFAULT_TILE
     xy, colors = inputs[0], inputs[3]
     args = Args(
         (P * 11)(*map(pointer, inputs)),
@@ -72,11 +74,11 @@ def _run(inputs, outputs, cache, spec, upstream=(), grads=(), absolute=None, mom
         if blend_weight is not None:
             flags |= CHUNK_BLEND_WEIGHT
         if backward_impl == "bucket":
-            _bucket.launch(args, xy, colors.shape[-1], flags, cache[7:], bucket_options, bool(grads))
+            _bucket.launch(args, xy, colors.shape[-1], flags, cache[7:], bucket_options, bool(grads), tile)
             return
         source = _BACKWARD_SOURCES[backward_impl] if grads else "raster"
         channels = 0 if source == "chunk_backward" and upstream[0] is None else colors.shape[-1]
-        lib = library(source, gpu_cc(xy.device), channels, flags)
+        lib = library(source, gpu_cc(xy.device), channels, flags, tile=tile)
         check_launch(
             lib.launch(ct.byref(args), torch.cuda.current_stream().cuda_stream, bool(grads))
         )
@@ -88,7 +90,8 @@ class _Raster(torch.autograd.Function):
         w, h, f, impl, *extra = spec
         bucket_options = extra[0] if extra else _bucket.BucketOptions()
         flat_gradients = extra[1] if len(extra)>1 else False
-        ctx.spec = (w, h, f, impl, bucket_options._replace(packed=None), flat_gradients)
+        tile = extra[2] if len(extra) > 2 else DEFAULT_TILE
+        ctx.spec = (w, h, f, impl, bucket_options._replace(packed=None), flat_gradients, tile)
         inputs = (xy, conic, opacity, colors, z, plane, normals, bg, K, offsets, ids)
 
         def image(channels, enabled=True, dtype=None):
@@ -119,7 +122,7 @@ class _Raster(torch.autograd.Function):
         )
         hit = cache[-1]
         if impl == "bucket":
-            cache += _bucket.allocate(xy, ids, w, h, f, colors.shape[-1], bucket_options)
+            cache += _bucket.allocate(xy, ids, w, h, f, colors.shape[-1], bucket_options, tile)
         _run(inputs, outputs, cache, spec)
         ctx.save_for_backward(*inputs, *outputs, *cache)
         if hit is not None:
@@ -131,7 +134,7 @@ class _Raster(torch.autograd.Function):
     def backward(ctx, *out_grads):
         saved = ctx.saved_tensors
         inputs, outputs, cache = saved[:11], saved[11:20], saved[20:]
-        width, height, flags, impl, bucket_options, flat_gradients = ctx.spec
+        width, height, flags, impl, bucket_options, flat_gradients, tile = ctx.spec
         xy = inputs[0]
         candidates = getattr(xy, "auxiliary_absgrad_candidates", None)
         collect_moments = getattr(xy, "compute_position_moments", False)
@@ -192,7 +195,7 @@ class _Raster(torch.autograd.Function):
         moments = xy.new_zeros((*xy.shape[:-1], 6)) if collect_moments else None
         max_t = xy.new_zeros(xy.shape[:-1]) if collect_max_t else None
         weight = xy.new_zeros(xy.shape[:-1]) if collect_weight else None
-        _run(inputs, outputs, cache, (width, height, flags, impl, bucket_options), upstream, grads, absolute, moments,
+        _run(inputs, outputs, cache, (width, height, flags, impl, bucket_options, flat_gradients, tile), upstream, grads, absolute, moments,
              candidates if abs_only else None, max_t, weight)
         if max_t is not None:
             previous = getattr(xy, "max_transmittance", None)
@@ -216,9 +219,9 @@ def rasterize(
     xy, conics, opacity, colors, z, planes, normals, background, K, offsets, ids, size, flags,
     *, backward_impl="warp", compute_max_transmittance=False, compute_blend_weight=False,
     bucket_size=128, bucket_half2=False, bucket_half_cache=False, bucket_lpt=True, bucket_packed=None,
-    flat_gradients=False, bucket_alpha_cap=.999,
+    flat_gradients=False, bucket_alpha_cap=.999, tile_size=16,
 ) -> RasterResult:
-    """Single pinhole view, 16-pixel tiles, float32.
+    """Single pinhole view, float32. Tile size is pixels in (width, height) order.
 
     A positive color channel count requests render. Mode selects each other output
     independently, including ALPHA, HARD_ALPHA and the per-Gaussian HIT mask.
@@ -242,22 +245,22 @@ def rasterize(
     return _rasterize(xy, conics, opacity, colors, z, planes, normals, background, K, offsets, ids, size, flags,
                       backward_impl, compute_max_transmittance, compute_blend_weight, batched=False,
                       bucket_options=_bucket.BucketOptions(bucket_size, bucket_half2, bucket_half_cache, bucket_lpt, bucket_packed, bucket_alpha_cap),
-                      flat_gradients=flat_gradients)
+                      flat_gradients=flat_gradients, tile_size=tile_size)
 
 
 def rasterize_batch(xy, conics, opacity, colors, z, planes, normals, background, K, offsets, ids, size, flags,
                     *, backward_impl="warp", compute_max_transmittance=False, compute_blend_weight=False,
                     bucket_size=128, bucket_half2=False, bucket_half_cache=False, bucket_lpt=True, bucket_packed=None,
-                    flat_gradients=False, bucket_alpha_cap=.999):
+                    flat_gradients=False, bucket_alpha_cap=.999, tile_size=16):
     """Rasterize [B,N,2] projected centers into contiguous [B,C,H,W] images."""
     return _rasterize(xy, conics, opacity, colors, z, planes, normals, background, K, offsets, ids, size, flags,
                       backward_impl, compute_max_transmittance, compute_blend_weight, batched=True,
                       bucket_options=_bucket.BucketOptions(bucket_size, bucket_half2, bucket_half_cache, bucket_lpt, bucket_packed, bucket_alpha_cap),
-                      flat_gradients=flat_gradients)
+                      flat_gradients=flat_gradients, tile_size=tile_size)
 
 
 def _rasterize(xy, conics, opacity, colors, z, planes, normals, background, K, offsets, ids, size, flags,
-               backward_impl, compute_max_transmittance, compute_blend_weight, batched, bucket_options, flat_gradients):
+               backward_impl, compute_max_transmittance, compute_blend_weight, batched, bucket_options, flat_gradients, tile_size):
     w, h = size
     if backward_impl == "bucket":
         bucket_options.validate()
@@ -278,7 +281,9 @@ def _rasterize(xy, conics, opacity, colors, z, planes, normals, background, K, o
         spec_flags |= CHUNK_MAX_TRANSMITTANCE
     if compute_blend_weight:
         spec_flags |= CHUNK_BLEND_WEIGHT
-    grid = ((h+15)//16, (w+15)//16)
+    tile = raster_tile_shape(tile_size)
+    tile_w, tile_h = tile
+    grid = ((h - 1) // tile_h + 1, (w - 1) // tile_w + 1)
     offset_shapes = ((b, *grid),) if batched else (grid, (1, *grid))
     if offsets.shape not in offset_shapes or ids.ndim != 1:
         raise ValueError("Expected one tile-offset grid per camera and flat intersection IDs")
@@ -322,6 +327,6 @@ def _rasterize(xy, conics, opacity, colors, z, planes, normals, background, K, o
         feature(K, (3, 3)),
         offsets.contiguous(),
         ids.contiguous(),
-        (w, h, spec_flags, backward_impl, bucket_options, flat_gradients),
+        (w, h, spec_flags, backward_impl, bucket_options, flat_gradients, tile),
     )
     return RasterResult(*result)

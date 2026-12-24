@@ -23,7 +23,7 @@ struct ProjectionArgs {
     const float *sort_direction;  // [B, 2] camera-space slopes
     uint32_t *sort_keys;  // [B, N] optional sortable depth keys
     int *tile_counts;
-    int tile_size;
+    int tile_width_px, tile_height_px;
 };
 struct ProjectionStep {
     AdamGroup groups[4]; // mean, log scale, raw quaternion, opacity logit
@@ -42,7 +42,7 @@ struct TilePairs {
     int *counts;
     int64_t *keys;
     int *ids;
-    int tile_size, width, height, points_per_camera;  // width and height in tiles
+    int tile_width_px, tile_height_px, width, height, points_per_camera;  // width and height in tiles
     const uint32_t *sort_keys;
 };
 } // namespace lite_raster

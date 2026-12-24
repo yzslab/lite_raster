@@ -38,7 +38,7 @@ class BucketReplay(unittest.TestCase):
                 torch.testing.assert_close(grad_opacity,torch.zeros_like(grad_opacity))
                 torch.testing.assert_close(grad_color,torch.full_like(grad_color,.99))
 
-    def scene(self, b, channels, n=193):
+    def scene(self, b, channels, n=193, tile=(16, 16)):
         torch.manual_seed(123)
         device = "cuda"
         xy = torch.randn(b, n, 2, device=device) * 7 + 12
@@ -57,11 +57,14 @@ class BucketReplay(unittest.TestCase):
         K[:, 0, 0] += 3 * torch.arange(b, device=device)
         # Empty, unaligned, full and multiple-bucket tile ranges in each camera.
         offsets, ids = [], []
+        columns, rows = (19 - 1) // tile[0] + 1, (21 - 1) // tile[1] + 1
+        limits = (min(n, 17), 0, min(n, 129), n)
         for camera in range(b):
-            for count in (min(n, 17), 0, min(n, 129), n):
+            for tile_index in range(columns * rows):
+                count = limits[tile_index % len(limits)]
                 offsets.append(len(ids))
                 ids.extend(range(camera*n, camera*n+count))
-        offsets = torch.tensor(offsets, device=device, dtype=torch.int32).reshape(b, 2, 2)
+        offsets = torch.tensor(offsets, device=device, dtype=torch.int32).reshape(b, rows, columns)
         ids = torch.tensor(ids, device=device, dtype=torch.int32)
         inputs = xy, conic, opacity, color, z, plane, normal, bg
         if b == 1:
@@ -69,7 +72,7 @@ class BucketReplay(unittest.TestCase):
             K, offsets = K[0], offsets[0]
         return inputs, K, offsets, ids
 
-    def render(self, b, scene, flags, implementation, *, sparse=False, half=False, candidate=False):
+    def render(self, b, scene, flags, implementation, *, sparse=False, half=False, candidate=False, tile=(16, 16)):
         inputs, K, offsets, ids = scene
         inputs = tuple(t.clone().requires_grad_() for t in inputs)
         xy = inputs[0]
@@ -79,7 +82,7 @@ class BucketReplay(unittest.TestCase):
             xy.auxiliary_absgrad_candidates = torch.arange(xy.shape[-2], device=xy.device) % 2 == 0
         api = single if b == 1 else multi
         out = api.rasterize(*inputs, K, offsets, ids, (19, 21), flags,
-                            backward_impl=implementation, bucket_half2=half, bucket_half_cache=half,
+                            backward_impl=implementation, bucket_half2=half, bucket_half_cache=half, tile_size=tile,
                             compute_max_transmittance=not candidate, compute_blend_weight=not candidate)
         images = [out.render] if sparse else [t for t in out[:-1] if t is not None]
         if sparse and out.exp_depth is not None:
@@ -105,6 +108,22 @@ class BucketReplay(unittest.TestCase):
                         for a, c in zip(ref, actual):
                             if a is not None:
                                 torch.testing.assert_close(a, c, rtol=4e-4, atol=2e-5)
+
+    def test_rectangular_bucket_checkpoints(self):
+        flags = Mode.ALPHA | Mode.INVERSE | Mode.HARD | Mode.NORMAL | Mode.RADE
+        cases = [((16, 8), b, channels, outputs) for b in (1, 4)
+                 for channels, outputs in ((3, Mode.ALPHA), (3, flags), (9, flags))]
+        cases += [(tile, 1, 3, outputs) for tile in ((8, 16), (8, 8)) for outputs in (Mode.ALPHA, flags)]
+        for tile, b, channels, outputs in cases:
+            with self.subTest(tile=tile, batch=b, channels=channels, outputs=outputs):
+                # Unaligned tile starts and long lists span multiple checkpoints.
+                scene = self.scene(b, channels, 257, tile)
+                reference = self.render(b, scene, outputs, "chunk", tile=tile)
+                actual = self.render(b, scene, outputs, "bucket", tile=tile)
+                for ref, result in zip(reference, actual):
+                    for expected, observed in zip(ref, result):
+                        if expected is not None:
+                            torch.testing.assert_close(expected, observed, rtol=5e-4, atol=5e-5)
 
     def test_half_and_candidate(self):
         for b in (1, 4):

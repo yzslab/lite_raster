@@ -4,6 +4,7 @@ import ctypes as ct
 import torch
 
 from ._batch import check_batch
+from ._tile import tile_shape
 from .backend import TilePairs, check_launch, gpu_cc, library, pointer
 
 _INT_MAX = 2**31 - 1
@@ -11,12 +12,13 @@ _INT_MAX = 2**31 - 1
 
 def _grid(image_size, tile_size, n):
     w, h = image_size
-    if min(w, h, tile_size) <= 0 or max(w, h, tile_size, n) > _INT_MAX:
+    tile_w, tile_h = tile_shape(tile_size)
+    if min(w, h) <= 0 or max(w, h, n) > _INT_MAX:
         raise ValueError("Expected positive int32 image and tile dimensions and an int32 Gaussian count")
-    width, height = (w-1)//tile_size+1, (h-1)//tile_size+1
+    width, height = (w-1)//tile_w+1, (h-1)//tile_h+1
     if width * height > _INT_MAX:
         raise OverflowError("Tile IDs exceed the int32 renderer layout")
-    return tile_size, width, height
+    return (tile_w, tile_h), width, height
 
 
 def _opacity(tensor, reference, n, b=1):
@@ -84,7 +86,7 @@ def _encode(pre, projection, opacity, tile_size, precise, sort_keys, isect_sort)
         from ._chained import _extension, sort_option
         return _extension(gpu_cc(radii.device)).binning(inputs[1], inputs[0], inputs[2], conics,
                                                         opacity if precise else None, sort_keys,
-                                                        *pre[2], tile_size, sort_option(isect_sort))
+                                                        *pre[2], grid[0], sort_option(isect_sort))
     with torch.cuda.device(radii.device):
         counts = torch.empty_like(radii, memory_format=torch.contiguous_format)
         keys, ids = _buffers(counts, 0)
@@ -92,7 +94,7 @@ def _encode(pre, projection, opacity, tile_size, precise, sort_keys, isect_sort)
             lib = library("intersections", gpu_cc(radii.device))
             stream = torch.cuda.current_stream().cuda_stream
             args = (b*n, *map(pointer, inputs), pointer(conics))
-            pairs = TilePairs(pointer(opacity), pointer(counts), None, None, *grid, n, pointer(sort_keys))
+            pairs = TilePairs(pointer(opacity), pointer(counts), None, None, *grid[0], *grid[1:], n, pointer(sort_keys))
             check_launch(lib.intersect_tiles(ct.byref(pairs), *args, None, stream))
             ends = counts.reshape(-1).cumsum(0, dtype=torch.int64)
             length = int(ends[-1].item())

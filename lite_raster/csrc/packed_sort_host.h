@@ -9,8 +9,8 @@ extern "C" int sort_packed(void *, size_t *, uint64_t *, uint64_t *, int, int, i
 extern "C" int unpack_packed(const uint64_t *, int64_t *, int *, int, int, int, int, int, cudaStream_t);
 
 std::array<Tensor, 4> encode_packed(const ProjectionArgs &args, const Tensor &radii, const float *conics,
-                                  const float *opacity, int tile, cudaStream_t stream, Tensor counts) {
-    const int width = (args.w - 1) / tile + 1, height = (args.h - 1) / tile + 1;
+                                  const float *opacity, const std::array<int,2>& tile, cudaStream_t stream, Tensor counts) {
+    const int width = (args.w - 1) / tile[0] + 1, height = (args.h - 1) / tile[1] + 1;
     TORCH_CHECK(int64_t(width) * height * args.cameras <= INT_MAX, "Tile IDs exceed int32");
     const int tiles = width * height * args.cameras, n = args.n * args.cameras;
     int row_bits = 0, tile_bits = 0;
@@ -21,7 +21,7 @@ std::array<Tensor, 4> encode_packed(const ProjectionArgs &args, const Tensor &ra
         return encode_native(args, radii, conics, opacity, tile, stream, counts);
     const bool have_counts = counts.defined();
     if (!have_counts) counts = at::empty_like(radii);
-    TilePairs pairs{opacity, counts.data_ptr<int>(), nullptr, nullptr, tile, width, height, args.n, nullptr};
+    TilePairs pairs{opacity, counts.data_ptr<int>(), nullptr, nullptr, tile[0], tile[1], width, height, args.n, nullptr};
     const auto xy = static_cast<const float2 *>(args.out[1]);
     const auto z = static_cast<const float *>(args.out[2]);
     Tensor ends;

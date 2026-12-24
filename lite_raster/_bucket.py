@@ -4,6 +4,7 @@ from typing import NamedTuple
 
 import torch
 
+from ._tile import DEFAULT_TILE
 from .backend import BucketArgs, check_launch, gpu_cc, library, pointer
 
 
@@ -28,8 +29,10 @@ def rgb_specialization(channels, flags):
     return channels == 3 and not flags & (2047 ^ (128 | 512))
 
 
-def allocate(xy, ids, width, height, flags, channels, options):
-    tiles = ((width + 15) // 16) * ((height + 15) // 16) * (xy.shape[0] if xy.ndim == 3 else 1)
+def allocate(xy, ids, width, height, flags, channels, options, tile=DEFAULT_TILE):
+    tile_w, tile_h = tile
+    area = tile_w * tile_h
+    tiles = ((width - 1) // tile_w + 1) * ((height - 1) // tile_h + 1) * (xy.shape[0] if xy.ndim == 3 else 1)
     slots = ids.numel() // options.size
     if (slots + tiles) * 4 >= 2**31 - 512:
         raise ValueError("Bucket task table exceeds CUDA indexing limits")
@@ -37,7 +40,7 @@ def allocate(xy, ids, width, height, flags, channels, options):
     fields = 1 if channels > 8 else 1 + channels + bool(flags & 1) + bool(flags & 4) + 3 * bool(flags & 16)
     if flags & (2 | 64 | 256):
         fields += 1 + bool(flags & 2) + bool(flags & 64)
-    states = torch.empty((slots, 256, fields), device=xy.device,
+    states = torch.empty((slots, area, fields), device=xy.device,
                          dtype=torch.float16 if rgb and options.half_cache else torch.float32)
     tasks = torch.empty(slots + tiles, dtype=torch.int32, device=xy.device)
     packed = None
@@ -46,11 +49,11 @@ def allocate(xy, ids, width, height, flags, channels, options):
         if packed.shape != (xy.numel()//2,12) or packed.device != xy.device or packed.dtype != xy.dtype or not packed.is_contiguous():
             raise ValueError("Invalid prepacked RGB bucket attributes")
     order = torch.empty(tiles, dtype=torch.int32, device=xy.device) if options.lpt and tiles <= 32768 and ids.numel() >= 64*tiles else None
-    exponents = torch.empty((slots,256), dtype=torch.int8, device=xy.device) if rgb and options.half_cache else None
+    exponents = torch.empty((slots,area), dtype=torch.int8, device=xy.device) if rgb and options.half_cache else None
     return states, tasks, packed, order, exponents
 
 
-def launch(args, xy, channels, flags, cache, options, backward):
+def launch(args, xy, channels, flags, cache, options, backward, tile=DEFAULT_TILE):
     states, tasks, packed, order, exponents = cache
     rgb = packed is not None
     rows = xy.numel() // 2 if not backward and options.packed is None else 0
@@ -66,5 +69,5 @@ def launch(args, xy, channels, flags, cache, options, backward):
     variant = (options.size, rgb and options.half2, rgb and options.half_cache)
     if options.alpha_cap != .999:
         variant += (options.alpha_cap,)
-    lib = library(source, gpu_cc(xy.device), channels, flags, variant)
+    lib = library(source, gpu_cc(xy.device), channels, flags, variant, tile=tile)
     check_launch(lib.bucket_launch(ct.byref(data), torch.cuda.current_stream().cuda_stream, backward))

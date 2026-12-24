@@ -13,7 +13,11 @@ import time
 from pathlib import Path
 
 
+from ._tile import DEFAULT_TILE, tile_defines
+
+
 HERE = Path(__file__).resolve().parent / "csrc"
+
 RASTER_LIBRARIES = ("raster", "warp_backward", "chunk_backward")
 BUCKET_LIBRARIES = ("bucket_maps", "bucket_rgb")
 CHUNK_MAX_TRANSMITTANCE = 1 << 11
@@ -30,7 +34,7 @@ _INCLUDES = {
     "intersections": ("tile_intersections.cuh", "projection_api.h", "packed_sort.cuh", "two_stage_sort.cuh"),
     "tile_loss": ("rgb_error.cuh",),
     "joint_loss": ("rgb_error.cuh",),
-    "rgb_removal": (),
+    "rgb_removal": ("raster_args.cuh",),
     "cluster_preprocess": ("sh_color.cu", "sh_direction.cuh", "adam.cuh", "rounding.cuh", "projection_api.h", "bucket_packed.cuh"),
     "cluster_bounds": ("cluster_cull.cu",),
     "cluster_bounds_cached": ("cluster_bounds.cu", "cluster_cull.cu"),
@@ -132,7 +136,7 @@ def _publish(target, command):
                 os.replace(output, target)
 
 
-def compiled_path(source, cc, channels=0, flags=0, variant=()):
+def compiled_path(source, cc, channels=0, flags=0, variant=(), *, tile=DEFAULT_TILE):
     if source not in _INCLUDES:
         raise ValueError(f"Unknown lite_raster operation: {source}")
     if source in RASTER_LIBRARIES:
@@ -156,6 +160,8 @@ def compiled_path(source, cc, channels=0, flags=0, variant=()):
     options = ["-std=c++17", "-O3", "--shared", "-Xcompiler", "-fPIC", "--cudart", "shared",
                "-Xlinker", "-rpath", "-Xlinker", str(Path(nvcc).parents[1] / "lib64"),
                f"-arch=sm_{cc}", f"-DCHANNELS={channels}", f"-DFLAGS={flags}"]
+    if tile != DEFAULT_TILE:
+        options.extend(tile_defines(tile))
     if source in BUCKET_LIBRARIES:
         size, half, compressed, *alpha = variant
         if alpha and (len(alpha) != 1 or alpha[0] not in (.99, .999)):

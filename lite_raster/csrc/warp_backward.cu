@@ -9,8 +9,8 @@ constexpr int WarpsPerBlock = 4;
 template <int D, int F>
 constexpr bool RGBOnly = D == 3 && (F & ~(ReturnAlpha | ReturnHit)) == 0;
 // One warp replays this many pixels in the full RGB backward.
-constexpr int RGBWarpWidth = 16, RGBWarpHeight = 8;
-constexpr int RGBWarpsPerTile = (16 / RGBWarpWidth) * (16 / RGBWarpHeight);
+constexpr int RGBWarpWidth = TileWidth, RGBWarpHeight = 8;
+constexpr int RGBWarpsPerTile = (TileWidth / RGBWarpWidth) * (TileHeight / RGBWarpHeight);
 
 __device__ __forceinline__ void tile_add(float *dst, float value) {
 #pragma unroll
@@ -59,24 +59,24 @@ template <int D, int F, bool AbsOnly = false, RGBStats Stats = RGBStats::Dynamic
     const int area = a.width * a.height;
     constexpr bool split_rgb = RGBOnly<D, F> && !AbsOnly;
     constexpr int parts = split_rgb ? RGBWarpsPerTile : 1;
-    constexpr int group_w = split_rgb ? RGBWarpWidth : 16;
-    constexpr int group_h = split_rgb ? RGBWarpHeight : 16;
+    constexpr int group_w = split_rgb ? RGBWarpWidth : TileWidth;
+    constexpr int group_h = split_rgb ? RGBWarpHeight : TileHeight;
     constexpr int row_stride = 32 / group_w;
-    constexpr int PixelsPerLane = 8 / parts;
+    constexpr int PixelsPerLane = TileArea / (32 * parts);
     constexpr bool stage_rgb = AbsOnly || split_rgb;
     constexpr bool inv = F & Inverse, hard_inv = F & Hard, hard_z = F & HardDepth;
     constexpr bool expected = F & Expected, median = F & Median, normal = F & Normal;
     constexpr bool rade = F & Rade, hard = hard_inv || hard_z || (F & ReturnHardAlpha);
     constexpr bool depth = inv || hard_inv || hard_z || expected || median;
     const int lane = threadIdx.x, warp = threadIdx.y;
-    const int tiles_x = (a.width + 15) / 16, tiles_y = (a.height + 15) / 16;
+    const int tiles_x = (a.width + TileWidth - 1) / TileWidth, tiles_y = (a.height + TileHeight - 1) / TileHeight;
     const int group = blockIdx.x * WarpsPerBlock + warp;
     const int tile = group / parts;
     const int local = group % parts;
     if (tile >= tiles_x * tiles_y)
         return;
-    const int x0 = (tile % tiles_x) * 16 + (local % (16 / group_w)) * group_w;
-    const int y0 = (tile / tiles_x) * 16 + (local / (16 / group_w)) * group_h;
+    const int x0 = (tile % tiles_x) * TileWidth + (local % (TileWidth / group_w)) * group_w;
+    const int y0 = (tile / tiles_x) * TileHeight + (local / (TileWidth / group_w)) * group_h;
     const int x = x0 + lane % group_w;
     const int first_y = y0 + lane / group_w;
     int begin = ((int *)a.in[Offsets])[blockIdx.z * tiles_x * tiles_y + tile];
@@ -409,7 +409,7 @@ template <int D, int F, bool AbsOnly = false, RGBStats Stats = RGBStats::Dynamic
 extern "C" int launch(Args *args, cudaStream_t stream, bool backward) {
     if (!backward)
         return cudaErrorInvalidValue;
-    int tiles = ((args->width + 15) / 16) * ((args->height + 15) / 16);
+    int tiles = ((args->width + TileWidth - 1) / TileWidth) * ((args->height + TileHeight - 1) / TileHeight);
     const int blocks = (tiles + WarpsPerBlock - 1) / WarpsPerBlock;
     if constexpr (CHANNELS == 3) {
         if (args->absgrad_candidates) {

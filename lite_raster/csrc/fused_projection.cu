@@ -200,8 +200,8 @@ __device__ __forceinline__ void project_view(lite_raster::ProjectionArgs a, Step
         if constexpr (Count) {
             CountOnly counter;
             a.tile_counts[i] = lite_raster::precise_tiles(
-                make_float2(xy.x,xy.y), inv[0][0], inv[0][1], inv[1][1], step.opacity[i], a.tile_size,
-                (a.w-1)/a.tile_size+1, (a.h-1)/a.tile_size+1, counter);
+                make_float2(xy.x,xy.y), inv[0][0], inv[0][1], inv[1][1], step.opacity[i], a.tile_width_px, a.tile_height_px,
+                (a.w-1)/a.tile_width_px+1, (a.h-1)/a.tile_height_px+1, counter);
         }
         put3(out3(a.out[Direction], i), dir);
         if (a.out[Compensation]) static_cast<float *>(a.out[Compensation])[i] = compensation;
