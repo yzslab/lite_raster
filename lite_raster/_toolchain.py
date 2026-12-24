@@ -164,6 +164,11 @@ def compiled_path(source, cc, channels=0, flags=0, variant=(), *, tile=DEFAULT_T
         options.extend(tile_defines(tile))
     if source in BUCKET_LIBRARIES:
         size, half, compressed, *alpha = variant
+        if alpha and alpha[-1] == "half2_conic":
+            if source != "bucket_rgb" or not half:
+                raise ValueError("Precomputed conics require the Half2 RGB bucket")
+            alpha.pop()
+            options.append("-DPACK_HALF2_CONIC=1")
         if alpha and (len(alpha) != 1 or alpha[0] not in (.99, .999)):
             raise ValueError("Unsupported bucket alpha cap")
         options += [f"-DBUCKET_SIZE={size}", f"-DHALF_MODE={5 if half else 0}",

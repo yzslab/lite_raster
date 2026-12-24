@@ -350,6 +350,11 @@ __global__ void project(lite_raster::ProjectionArgs a, Step step) {
         if constexpr (fused) step.opacity += int64_t(blockIdx.y) * a.n;
         project_view<Mode, false, WriteSortKeys>(camera_args<WriteSortKeys>(a, blockIdx.y), step, i, gm, gs, gq);
     } else {
+        if constexpr (Recompute && Selective && Single && fused) {
+            if (!step.d_scale && !a.out[Compensation] && !a.stats[0] && !a.stats[2] && !a.gv
+                && !has_projection_gradient(a,i) && (!step.d_opacity || step.d_opacity[i]==0.f))
+                return;
+        }
         Activated activated{};
         const Activated *active = nullptr;
         if constexpr (Recompute) {
@@ -417,6 +422,41 @@ __global__ void gather_project(lite_raster::ProjectionArgs a, lite_raster::Proje
         camera_step.opacity += int64_t(c)*a.n;
         project_view<Mode,false,WriteSortKeys,Count>(view,camera_step,i,gm,gs,gq,0.f,&active);
     }
+}
+
+template<bool Single>
+__global__ void project_pending_rows(lite_raster::ProjectionArgs args,lite_raster::ProjectionStep step,
+                                     const int *clusters,const int *count,int cluster,int64_t *ids) {
+    const int i=blockIdx.x*blockDim.x+threadIdx.x, capacity=args.n;
+    if (i>=capacity) return;
+    const int n=*count;
+    if (i>=n) {
+        // The compact camera-major rows occupy the prefix of every output.
+        // Only the count scan reads the unused suffix.
+        if constexpr (Single) args.tile_counts[i]=0;
+        else for (int c=0;c<args.cameras;++c)
+            args.tile_counts[int64_t(args.cameras)*n+int64_t(c)*(capacity-n)+i-n]=0;
+        return;
+    }
+    const int64_t row=int64_t(clusters[i/cluster])*cluster+i%cluster;
+    ids[i]=row;
+    if constexpr (!Single) args.n=n;
+    const Activated active=activate_row(step,row);
+    put3(const_cast<float*>(args.scale)+3*i,active.scale);
+    V gm(0.f),gs(0.f); Q gq(0.f);
+    if constexpr (Single) {
+        project_view<0,false,false,true>(args,step,i,gm,gs,gq,0.f,&active);
+    } else for (int c=0;c<args.cameras;++c) {
+        auto camera_step=step;
+        camera_step.opacity+=int64_t(c)*n;
+        project_view<0,false,false,true>(camera_args<false>(args,c),camera_step,i,gm,gs,gq,0.f,&active);
+    }
+}
+
+__global__ void projection_counts(const int *rows,const int64_t *totals,int64_t *meta,bool two_stage) {
+    meta[0]=*rows;
+    meta[1]=totals[0];
+    if (two_stage) meta[2]=totals[1];
 }
 
 template<int Mode,bool Sort,bool Recompute>
@@ -493,4 +533,20 @@ extern "C" int projection(const lite_raster::ProjectionArgs *a, int mode, cudaSt
 extern "C" int projection_adam(const lite_raster::ProjectionArgs *a, int mode, cudaStream_t stream, bool back,
                                const lite_raster::ProjectionStep *step) {
     return dispatch(a, mode, stream, back, *step);
+}
+
+extern "C" int projection_pending(const lite_raster::ProjectionArgs *args,const lite_raster::ProjectionStep *step,
+                                  const int *clusters,const int *count,int cluster,int64_t *ids,cudaStream_t stream) {
+    const int blocks=(args->n-1)/128+1;
+    if (args->cameras==1)
+        project_pending_rows<true><<<blocks,128,0,stream>>>(*args,*step,clusters,count,cluster,ids);
+    else
+        project_pending_rows<false><<<blocks,128,0,stream>>>(*args,*step,clusters,count,cluster,ids);
+    return cudaGetLastError();
+}
+
+extern "C" int projection_pending_counts(const int *rows,const int64_t *totals,int64_t *meta,
+                                          bool two_stage,cudaStream_t stream) {
+    projection_counts<<<1,1,0,stream>>>(rows,totals,meta,two_stage);
+    return cudaGetLastError();
 }

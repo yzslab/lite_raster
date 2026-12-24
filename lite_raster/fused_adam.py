@@ -5,7 +5,9 @@ from weakref import ref
 import torch
 
 from ._batch import check_batch
-from ._chained import project_encode
+from ._tile import DEFAULT_TILE, tile_shape
+from ._chained import _extension, project_encode
+from ._rgb_training import extension as rgb_training_extension
 from .backend import AdamGroup, P, ProjectionStep, check_launch, gpu_cc, library, pointer
 from .optim import moment_format, rounding_seed
 from .preprocess import _check_rows, _gather_geometry
@@ -18,7 +20,7 @@ class BackwardAdam:
     colors = ("shs_dc", "shs_rest")
 
     def __init__(self, optimizers, bounds_updates, *, fused_gather=False, recompute_geometry=False,
-                 fuse_tile_count=False, sh_direction_grad=False, selective_adam=False):
+                 fuse_tile_count=False, sh_direction_grad=False, selective_adam=False, native_rgb=False, tile=DEFAULT_TILE):
         self.groups = {group["name"]: (opt, group) for opt in optimizers for group in opt.param_groups}
         self.bounds_updates = bounds_updates
         self._pending_geometry = self._pending_colors = None
@@ -28,6 +30,8 @@ class BackwardAdam:
         self.fuse_tile_count = fuse_tile_count
         self.sh_direction_grad = sh_direction_grad
         self.selective_adam = selective_adam
+        self.native_rgb = native_rgb
+        self.tile = tile
 
     def _queue_geometry(self, ctx, upstream, d_opacity, d_scale):
         if self._applied or self._pending_geometry is not None:
@@ -57,6 +61,8 @@ class BackwardAdam:
         if geometry is not None and self.recompute_geometry and self._geometry_versions != tuple(
                 p._version for p in geometry[0][12:]):
             raise RuntimeError("Raw geometry changed before the recomputed fused Adam backward")
+        if self.native_rgb and geometry is not None and colors is not None and self._apply_native_rgb(geometry, colors):
+            return
         if self.sh_direction_grad and colors is not None and colors[-1]>0 and colors[1].requires_grad:
             if geometry is None:
                 raise RuntimeError("SH direction gradients require a pending fused projection backward")
@@ -74,8 +80,28 @@ class BackwardAdam:
             if colors is not None:
                 self._step_colors(*colors)
 
-    def _bind(self, names, params, active):
-        groups = (AdamGroup * len(names))()
+    def _apply_native_rgb(self, geometry, colors):
+        saved, spec, state, upstream, d_opacity, d_scale = geometry
+        ids, dirs, gate, params, grad, degree = colors
+        if (not self.recompute_geometry or not self.selective_adam or not self.sh_direction_grad
+                or not dirs.requires_grad or saved[0] is not ids
+                or spec[-1] != 0 or state or saved[11] is not None or d_scale is not None or d_opacity is None
+                or upstream[1] is None or upstream[3] is None
+                or any(g is not None for i,g in enumerate(upstream) if i not in (1,3))):
+            return False
+        groups, written = self._bind(self.geometry + self.colors, (*saved[12:], *params), (True,) * 6, native=True)
+        rgb_training_extension(gpu_cc(ids.device), self.tile).adam(
+            [saved[3],saved[4],saved[6],saved[7],saved[8],saved[9],saved[10],*saved[12:]],
+            [ids,dirs,gate,grad.contiguous()],
+            [upstream[1].contiguous(),upstream[3].contiguous(),d_opacity.contiguous()],
+            groups,degree,*spec[:4])
+        if len(ids):
+            torch.autograd.graph.increment_version(written)
+            self._record_bounds_update(saved[12:], ids, (True, True))
+        return True
+
+    def _bind(self, names, params, active, *, native=False):
+        groups = [] if native else (AdamGroup * len(names))()
         written = []
         for i, (name, param, needed) in enumerate(zip(names, params, active)):
             if not needed:
@@ -85,16 +111,24 @@ class BackwardAdam:
                 raise RuntimeError(f"Expected the current trainable {name} parameter")
             state = opt.row_state(param)
             first, second = state["exp_avg"], state["exp_avg_sq"]
+            tensors = (param, first, second)
+            settings = (group["lr"], *group["betas"], group["eps"])
+            if native:
+                seed = (rounding_seed(state, name, group.get("rounding_stream", "group"))
+                        if first.dtype == torch.bfloat16 or param.dtype == torch.bfloat16 else 0)
+                groups.append((*tensors, *settings, seed))
+                if param.numel():
+                    written.extend(tensors)
+                continue
             fmt = moment_format(param, first, second)
             if name != "shs_rest" and (fmt >= 2 or param.dtype != torch.float32):
                 raise ValueError(f"Unsupported compressed Adam layout for {name}")
             if name == "shs_dc" and fmt != 0:
                 raise ValueError("SH DC uses FP32 Adam moments")
             seed = rounding_seed(state, name, group.get("rounding_stream", "group")) if fmt or param.dtype == torch.bfloat16 else 0
-            groups[i] = AdamGroup(*map(pointer, (param, first, second)), group["lr"], *group["betas"], group["eps"],
-                                  fmt, param.dtype == torch.bfloat16, seed)
+            groups[i] = AdamGroup(*map(pointer, tensors), *settings, fmt, param.dtype == torch.bfloat16, seed)
             if param.numel():
-                written.extend((param, first, second))
+                written.extend(tensors)
         return groups, written
 
     def _step_colors(self, ids, dirs, gate, params, grad, degree, binding=None):
@@ -138,9 +172,31 @@ class BackwardAdam:
              (), stats, spec, True, step)
         if len(ids):
             torch.autograd.graph.increment_version(written)
-            for name, param, updated in zip(self.geometry[:2], params, active):
-                if updated:
-                    self.bounds_updates[name] = (ref(param), param._version - 1, param._version, ref(ids))
+            self._record_bounds_update(params, ids, active)
+
+    def _record_bounds_update(self, params, ids, active):
+        row_ref = ref(ids)
+        for name, param, updated in zip(self.geometry[:2], params, active):
+            if updated:
+                self.bounds_updates[name] = (ref(param), param._version - 1, param._version, row_ref)
+
+
+def project_pending_rgb(ctx, bounds, pre, raw, adam, spec, tile, updates):
+    """Run the direct RGB projection with device-side candidate row counts."""
+    view, K, _, center = pre
+    w, h, eps, clip, _ = spec
+    view, K, center = view.contiguous(), K.contiguous(), center.contiguous()
+    clusters, count = bounds.visible_rows(pre, raw[0], raw[1], eps, updates, pending=True)
+    ids, scales, radii, xy, z, conic, dirs, opacity, *isects = _extension(
+        gpu_cc(raw[0].device), bounds.opacity_aware_radius).project_pending(
+            raw, view, K, center, clusters, count, bounds.size, w, h, eps, clip, tile_shape(tile))
+    bounds.last_rows = ids
+    empty = scales.new_empty(0)
+    ctx.spec, ctx.adam = spec, adam
+    ctx.position_moment_state = {}
+    xy.position_moment_state = ctx.position_moment_state
+    ctx.save_for_backward(ids, empty, empty, scales, scales, empty, view, K, center, radii, conic, None, *raw)
+    return ids, (radii,xy,z,conic,dirs,None,None,None,None,None,opacity,scales,*isects)
 
 
 class _ProjectAdam(torch.autograd.Function):

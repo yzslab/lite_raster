@@ -25,6 +25,16 @@ template<bool BF16> __device__ inline void store_value(float *p, int64_t index, 
     else p[index] = value;
 }
 
+// Keep the FP32 contraction identical in the packed and scalar BF16 row
+// updates. A one-bit difference can change stochastic rounding.
+__device__ inline float row_adam_first(float beta, float old, float grad) {
+    return __fmaf_rn(1.f-beta,grad,__fmul_rn(beta,old));
+}
+
+__device__ inline float row_adam_parameter(float rate,float first,float old,bool second_of_pair) {
+    return second_of_pair ? __fadd_rn(old,__fmul_rn(-rate,first)) : __fmaf_rn(-rate,first,old);
+}
+
 template<int Format, bool BF16Param> __device__ inline void adam_update_format(AdamGroup a, int64_t dst,
                                                                              float g, float row_rate=0.f) {
     if constexpr (Format==0 && !BF16Param) {
@@ -33,7 +43,9 @@ template<int Format, bool BF16Param> __device__ inline void adam_update_format(A
         const unsigned random = mix32(static_cast<unsigned>(dst)^a.seed);
         float m = g;
         if constexpr (Format!=3) {
-            m = a.beta1*load_value<Format!=0>(a.first,dst)+(1.f-a.beta1)*g;
+            const float old=load_value<Format!=0>(a.first,dst);
+            if constexpr (Format==2 && BF16Param) m=row_adam_first(a.beta1,old,g);
+            else m=a.beta1*old+(1.f-a.beta1)*g;
             store_value<Format!=0>(a.first,dst,m,random);
         }
         float delta;
@@ -42,7 +54,8 @@ template<int Format, bool BF16Param> __device__ inline void adam_update_format(A
             store_value<Format==1>(a.second,dst,v,random>>16);
             delta = __fdiv_rn(-a.lr*m,__fsqrt_rn(v)+a.eps);
         } else delta = -row_rate*m;
-        const float p = load_value<BF16Param>(a.param,dst)+delta;
+        const float old=load_value<BF16Param>(a.param,dst);
+        const float p=Format==2 && BF16Param ? row_adam_parameter(row_rate,m,old,false) : old+delta;
         store_value<BF16Param>(a.param,dst,p,mix32(static_cast<unsigned>(dst)^a.seed^0xd1b54a35u));
     }
 }
@@ -72,8 +85,13 @@ template<int Format> __device__ inline void adam_update_pair(AdamGroup a,int64_t
         v[1]=a.beta2*a.second[dst+1]+(1.f-a.beta2)*gradient.y*gradient.y;
     } else if constexpr (Format!=3) {
         const __nv_bfloat162 previous=first[dst/2];
-        m[0]=a.beta1*__bfloat162float(previous.x)+(1.f-a.beta1)*gradient.x;
-        m[1]=a.beta1*__bfloat162float(previous.y)+(1.f-a.beta1)*gradient.y;
+        if constexpr (Format==2) {
+            m[0]=row_adam_first(a.beta1,__bfloat162float(previous.x),gradient.x);
+            m[1]=row_adam_first(a.beta1,__bfloat162float(previous.y),gradient.y);
+        } else {
+            m[0]=a.beta1*__bfloat162float(previous.x)+(1.f-a.beta1)*gradient.x;
+            m[1]=a.beta1*__bfloat162float(previous.y)+(1.f-a.beta1)*gradient.y;
+        }
         if constexpr (Format==1) {
             const __nv_bfloat162 variance=second[dst/2];
             v[0]=a.beta2*__bfloat162float(variance.x)+(1.f-a.beta2)*gradient.x*gradient.x;
@@ -90,9 +108,11 @@ template<int Format> __device__ inline void adam_update_pair(AdamGroup a,int64_t
     }
     const float delta0=Format<2?__fdiv_rn(-a.lr*m[0],__fsqrt_rn(v[0])+a.eps):-rate*m[0];
     const float delta1=Format<2?__fdiv_rn(-a.lr*m[1],__fsqrt_rn(v[1])+a.eps):-rate*m[1];
-    *param=__halves2bfloat162(
-        stochastic(__bfloat162float(old.x)+delta0,mix32(static_cast<unsigned>(dst)^a.seed^0xd1b54a35u)),
-        stochastic(__bfloat162float(old.y)+delta1,mix32(static_cast<unsigned>(dst+1)^a.seed^0xd1b54a35u)));
+    const float old0=__bfloat162float(old.x),old1=__bfloat162float(old.y);
+    const float p0=Format==2 ? row_adam_parameter(rate,m[0],old0,false) : old0+delta0;
+    const float p1=Format==2 ? row_adam_parameter(rate,m[1],old1,true) : old1+delta1;
+    *param=__halves2bfloat162(stochastic(p0,mix32(static_cast<unsigned>(dst)^a.seed^0xd1b54a35u)),
+                             stochastic(p1,mix32(static_cast<unsigned>(dst+1)^a.seed^0xd1b54a35u)));
 }
 
 __device__ inline void adam_update_selected_pair(AdamGroup a,int64_t dst,float2 g,float rate) {

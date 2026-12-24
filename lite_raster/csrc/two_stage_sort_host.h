@@ -20,7 +20,7 @@ void with_scratch(const Tensor& reference, Launch launch) {
 }
 
 std::array<Tensor, 4> encode_two_stage(const ProjectionArgs& args, const Tensor& radii, const float* conics,
-                             const float* opacity, const std::array<int,2>& tile, cudaStream_t stream, Tensor counts, bool omit_keys=false) {
+                             const float* opacity, const std::array<int,2>& tile, cudaStream_t stream, Tensor counts, bool omit_keys=false,Tensor precomputed_prefix={},int64_t precomputed_length=0,int64_t precomputed_visible=0) {
     const int width=(args.w-1)/tile[0]+1, height=(args.h-1)/tile[1]+1;
     TORCH_CHECK(int64_t(width)*height*args.cameras <= INT_MAX, "Tile IDs exceed int32");
     TORCH_CHECK(int64_t(args.n)*args.cameras <= INT_MAX, "Projected row IDs exceed int32");
@@ -42,15 +42,20 @@ std::array<Tensor, 4> encode_two_stage(const ProjectionArgs& args, const Tensor&
     }
 
     const int blocks=(n-1)/256+1;
-    auto totals=at::empty({blocks+1,2},radii.options().dtype(at::kLong));
-    auto prefix=at::empty_like(totals);
-    check(two_stage_count(&pairs,n,xy,radii.data_ptr<int>(),conics,totals.data_ptr(),have_counts,stream));
-    with_scratch(radii,[&](void* scratch,size_t* bytes) {
-        return two_stage_scan_blocks(scratch,bytes,totals.data_ptr(),prefix.data_ptr(),blocks+1,stream);
-    });
-    // One small host read for both variable lengths, as in the existing exact-size API.
-    const auto host=prefix.select(0,blocks).cpu();
-    const int64_t length64=host.data_ptr<int64_t>()[0], visible64=host.data_ptr<int64_t>()[1];
+    Tensor totals,prefix;
+    int64_t length64=precomputed_length,visible64=precomputed_visible;
+    if(precomputed_prefix.defined()) {
+        prefix=precomputed_prefix;
+    } else {
+        totals=at::empty({blocks+1,2},radii.options().dtype(at::kLong));
+        prefix=at::empty_like(totals);
+        check(two_stage_count(&pairs,n,xy,radii.data_ptr<int>(),conics,totals.data_ptr(),have_counts,stream));
+        with_scratch(radii,[&](void* scratch,size_t* bytes) {
+            return two_stage_scan_blocks(scratch,bytes,totals.data_ptr(),prefix.data_ptr(),blocks+1,stream);
+        });
+        const auto host=prefix.select(0,blocks).cpu();
+        length64=host.data_ptr<int64_t>()[0];visible64=host.data_ptr<int64_t>()[1];
+    }
     TORCH_CHECK(length64>=0 && length64<=INT_MAX && visible64>=0 && visible64<=n,"Tile list overflow");
     const int length=length64, visible=visible64;
     if (!length) {

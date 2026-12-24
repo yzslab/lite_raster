@@ -101,11 +101,11 @@ struct Packing {
     const float2 *xy;
     const float3 *conic;
     const float *opacity;
-    PackedSplat *out;
+    void *out;
     const int *radii;
 };
 
-template <int Degree, bool BF16 = false, bool Pack = false>
+template <int Degree, bool BF16 = false, int Pack = 0>
 __global__ void indexed_sh(Buffers a, const int64_t *ids, int n, int capacity, Packing packing) {
     constexpr int width = ((Degree + 1) * (Degree + 1) - 1) * 3;
     constexpr int pitch = width | 1;
@@ -129,8 +129,12 @@ __global__ void indexed_sh(Buffers a, const int64_t *ids, int n, int capacity, P
     if (i < n) {
         const int j=blockIdx.y*n+i;
         evaluate<Degree, false>(a, j, capacity, a.dc + int64_t(row) * 3, tile + lane * pitch);
-        if constexpr (Pack) {
-            if (vis) packing.out[j]=make_packed_splat(packing.xy,packing.conic,reinterpret_cast<const float3*>(a.rgb),packing.opacity,j);
+        if constexpr (Pack==2) {
+            if (vis) static_cast<PackedHalf2Splat*>(packing.out)[j]=
+                make_packed_half2_splat(packing.xy,packing.conic,reinterpret_cast<const float3*>(a.rgb),packing.opacity,j);
+        } else if constexpr (Pack) {
+            if (vis) static_cast<PackedSplat*>(packing.out)[j]=
+                make_packed_splat(packing.xy,packing.conic,reinterpret_cast<const float3*>(a.rgb),packing.opacity,j);
         }
     }
 }
@@ -164,14 +168,14 @@ extern "C" int geometry(void **p, int n, bool back, cudaStream_t st) {
             (float *)p[6], (float3 *)p[7], (float4 *)p[8], (float *)p[9]);
     return cudaGetLastError();
 }
-template<bool BF16, bool Pack = false> int launch_colors(void **p, int n, int degree, int capacity, int cameras, cudaStream_t st) {
+template<bool BF16, int Pack = 0> int launch_colors(void **p, int n, int degree, int capacity, int cameras, cudaStream_t st) {
     if (!n)
         return 0;
     Buffers a{(const float3 *)p[0], (float *)p[1], (float *)p[2],
               (const bool *)p[3],   (float *)p[4], (uint8_t *)p[5]};
     Packing packing{};
     if constexpr (Pack) packing={static_cast<const float2*>(p[7]),static_cast<const float3*>(p[8]),
-                                  static_cast<const float*>(p[9]),static_cast<PackedSplat*>(p[10]),
+                                  static_cast<const float*>(p[9]),p[10],
                                   static_cast<const int*>(p[11])};
 #define SH(D)                                                                                                  \
     case D:                                                                                                    \
@@ -195,8 +199,12 @@ extern "C" int colors_bf16(void **p, int n, int degree, int capacity, int camera
     return launch_colors<true>(p,n,degree,capacity,cameras,st);
 }
 extern "C" int colors_pack(void **p,int n,int degree,int capacity,int cameras,cudaStream_t st,bool bf16) {
-    if (bf16) return launch_colors<true,true>(p,n,degree,capacity,cameras,st);
-    return launch_colors<false,true>(p,n,degree,capacity,cameras,st);
+    if (bf16) return launch_colors<true,1>(p,n,degree,capacity,cameras,st);
+    return launch_colors<false,1>(p,n,degree,capacity,cameras,st);
+}
+extern "C" int colors_pack_half2(void **p,int n,int degree,int capacity,int cameras,cudaStream_t st,bool bf16) {
+    if (bf16) return launch_colors<true,2>(p,n,degree,capacity,cameras,st);
+    return launch_colors<false,2>(p,n,degree,capacity,cameras,st);
 }
 extern "C" int stats(void **p, int n, int cameras, cudaStream_t st) {
     if (n)
@@ -235,6 +243,30 @@ __device__ inline void update_four_bf16(lite_raster::AdamGroup a,int64_t dst,flo
     *first={__halves2bfloat162(mm[0],mm[1]),__halves2bfloat162(mm[2],mm[3])};
     *second={__halves2bfloat162(vv[0],vv[1]),__halves2bfloat162(vv[2],vv[3])};
 }
+
+__device__ inline void update_four_row_adam(lite_raster::AdamGroup a,int64_t dst,float4 gradient,unsigned mask,
+                                            const float *row_rate,int k) {
+    auto *param=reinterpret_cast<BFloat4*>(a.param)+dst/4;
+    auto *first=reinterpret_cast<BFloat4*>(a.first)+dst/4;
+    const BFloat4 p=*param,m=*first;
+    __nv_bfloat16 pp[4]={p.lo.x,p.lo.y,p.hi.x,p.hi.y};
+    __nv_bfloat16 mm[4]={m.lo.x,m.lo.y,m.hi.x,m.hi.y};
+    const float gg[4]={gradient.x,gradient.y,gradient.z,gradient.w};
+    #pragma unroll
+    for (int j=0;j<4;++j) if (mask&(1u<<j)) {
+        const unsigned index=static_cast<unsigned>(dst+j);
+        const float value=lite_raster::row_adam_first(a.beta1,__bfloat162float(mm[j]),gg[j]);
+        const int coefficient=k+j;
+        const bool second_of_pair=(index&1u) && coefficient%45!=0;
+        mm[j]=stochastic(value,mix32(index^a.seed));
+        pp[j]=stochastic(lite_raster::row_adam_parameter(row_rate[coefficient/45],value,
+                                                       __bfloat162float(pp[j]),second_of_pair),
+                         mix32(index^a.seed^0xd1b54a35u));
+    }
+    *param={__halves2bfloat162(pp[0],pp[1]),__halves2bfloat162(pp[2],pp[3])};
+    *first={__halves2bfloat162(mm[0],mm[1]),__halves2bfloat162(mm[2],mm[3])};
+}
+
 
 __device__ inline void update_four_rms(lite_raster::AdamGroup a,int64_t dst,float4 gradient,unsigned mask,
                                        const float *row_rate,int k) {
@@ -316,7 +348,7 @@ __global__ void color_backward_step(Buffers a, const int64_t *ids, ColorGroups g
         if constexpr (Degree==3 && Format>=0) {
             const int base=__shfl_sync(0xffffffff,row,0);
             const bool consecutive=__all_sync(0xffffffff,start+lane<n && row==base+lane);
-            if constexpr (Format==1 || Format==3) if (consecutive && capacity==16 && !(base&3)) {
+            if constexpr (Format==1 || Format==2 || Format==3) if (consecutive && capacity==16 && !(base&3)) {
                 const int64_t offset=int64_t(base)*45;
                 const auto *flat=reinterpret_cast<const float4*>(&tile[warp_id][0][0]);
                 #pragma unroll 4
@@ -329,6 +361,7 @@ __global__ void color_backward_step(Buffers a, const int64_t *ids, ColorGroups g
                     }
                     if (mask) {
                         if constexpr (Format==1) update_four_bf16(groups.rest,offset+k,flat[j],mask);
+                        else if constexpr (Format==2) update_four_row_adam(groups.rest,offset+k,flat[j],mask,row_rate[warp_id],k);
                         else update_four_rms(groups.rest,offset+k,flat[j],mask,row_rate[warp_id],k);
                     }
                 }
@@ -399,6 +432,10 @@ int launch_colors_adam(void **p, const lite_raster::AdamGroup *groups, int n, in
             reinterpret_cast<uintptr_t>(sh.rest.first) | reinterpret_cast<uintptr_t>(sh.rest.second);
         if (sh.rest.moment_format==1 && addresses%alignof(BFloat4)==0) {
             color_backward_step<3,Direction,true,1><<<(n+127)/128,128,0,stream>>>(a,(int64_t *)p[0],sh,n,capacity,cameras,direction,selective);
+            return cudaGetLastError();
+        }
+        if (sh.rest.moment_format==2 && cameras==1 && addresses%alignof(BFloat4)==0) {
+            color_backward_step<3,Direction,true,2><<<(n+127)/128,128,0,stream>>>(a,(int64_t *)p[0],sh,n,capacity,cameras,direction,selective);
             return cudaGetLastError();
         }
         if (sh.rest.moment_format==3 && reinterpret_cast<uintptr_t>(sh.rest.param)%alignof(BFloat4)==0) {

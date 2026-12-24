@@ -19,6 +19,7 @@ struct BucketArgs {
     float *wide_suffix;
 };
 
+#ifdef __CUDACC__
 template<int D>
 __device__ __forceinline__ void bucket_camera_images(Args &a, int camera) {
     const long long base = static_cast<long long>(camera) * a.width * a.height;
@@ -35,3 +36,4 @@ __device__ __forceinline__ void bucket_camera_images(Args &a, int camera) {
     if (a.in[Background]) a.in[Background] = static_cast<float *>(a.in[Background]) + D * camera;
     if (a.din[Background]) a.din[Background] = static_cast<float *>(a.din[Background]) + D * camera;
 }
+#endif

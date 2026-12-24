@@ -152,9 +152,88 @@ std::array<Tensor, 4> project_encode(const std::array<Tensor, 6>& inputs, const 
         return encode(args, *out[0], nullptr, nullptr, tile, stream, sort_impl);
     }
 }
+
+std::vector<Tensor> project_pending(const std::array<Tensor,4>& raw,const Tensor& view,const Tensor& K,
+                                    const Tensor& center,const Tensor& clusters,const Tensor& row_count,
+                                    int cluster,int w,int h,float eps,float clip,const std::array<int,2>& tile) {
+    c10::cuda::CUDAGuard guard(raw[0].device());
+    cudaStream_t stream=c10::cuda::getCurrentCUDAStream();
+    const int64_t capacity=raw[0].size(0), cameras=view.size(0), dense=capacity*cameras;
+    TORCH_CHECK(capacity>0 && cameras>0 && dense<=INT_MAX && cluster>0 && w>0 && h>0 && tile[0]>0 && tile[1]>0,
+                "Invalid clustered projection dimensions");
+    auto f=raw[0].options(), ints=f.dtype(at::kInt);
+    auto ids=at::empty({capacity},f.dtype(at::kLong));
+    auto scales=at::empty({capacity,3},f);
+    auto radii=at::empty({cameras,capacity},ints), xy=at::empty({cameras,capacity,2},f);
+    auto z=at::empty({cameras,capacity},f), opacity=at::empty_like(z);
+    auto conic=at::empty({cameras,capacity,3},f), dirs=at::empty_like(conic);
+    auto counts=at::empty_like(radii);
+
+    ProjectionArgs args{};
+    args.mean=args.scale=scales.data_ptr<float>();
+    args.view=view.data_ptr<float>(); args.K=K.data_ptr<float>(); args.center=center.data_ptr<float>();
+    args.out[0]=radii.data_ptr(); args.out[1]=xy.data_ptr(); args.out[2]=z.data_ptr();
+    args.out[3]=conic.data_ptr(); args.out[4]=dirs.data_ptr();
+    args.n=capacity; args.w=w; args.h=h; args.eps=eps; args.clip=clip; args.cameras=cameras;
+    args.tile_counts=counts.data_ptr<int>(); args.tile_width_px=tile[0]; args.tile_height_px=tile[1];
+    ProjectionStep step{};
+    for (int k=0;k<4;++k) step.raw[k]=raw[k].data_ptr<float>();
+    step.recompute=true; step.opacity=opacity.data_ptr<float>();
+    check(projection_pending(&args,&step,clusters.data_ptr<int>(),row_count.data_ptr<int>(),
+                             cluster,ids.data_ptr<int64_t>(),stream));
+
+    // Reuse the ordinary auto-sort threshold. For larger capacity, get the
+    // two-stage metadata up front, then select the sorter using the real count.
+    const bool scan_two_stage=cameras>1 && dense>=2000000;
+    Tensor prefix,ends;
+    const int64_t* totals;
+    if (scan_two_stage) {
+        const int blocks=(dense-1)/256+1;
+        auto blocks_totals=at::empty({blocks+1,2},f.dtype(at::kLong));
+        prefix=at::empty_like(blocks_totals);
+        TilePairs pairs{nullptr,counts.data_ptr<int>(),nullptr,nullptr,tile[0],tile[1],0,0,0,nullptr};
+        check(two_stage_count(&pairs,dense,nullptr,nullptr,nullptr,blocks_totals.data_ptr(),true,stream));
+        with_scratch(radii,[&](void* scratch,size_t* bytes) {
+            return two_stage_scan_blocks(scratch,bytes,blocks_totals.data_ptr(),prefix.data_ptr(),blocks+1,stream);
+        });
+        totals=prefix.data_ptr<int64_t>()+2*blocks;
+    } else {
+        ends=counts.reshape({-1}).cumsum(0,at::kLong);
+        totals=ends.data_ptr<int64_t>()+dense-1;
+    }
+    auto meta=at::empty({scan_two_stage?3:2},f.dtype(at::kLong));
+    check(projection_pending_counts(row_count.data_ptr<int>(),totals,
+                                   meta.data_ptr<int64_t>(),scan_two_stage,stream));
+    auto host=meta.cpu();
+    const int64_t n=host.data_ptr<int64_t>()[0], length=host.data_ptr<int64_t>()[1];
+    TORCH_CHECK(n>=0 && n<=capacity && length>=0 && length<=INT_MAX,"Invalid clustered projection counts");
+    args.n=n;
+    const int64_t rows=cameras*n;
+    ids=ids.narrow(0,0,n); scales=scales.narrow(0,0,n);
+    auto compact=[&](const Tensor& tensor) {
+        if (cameras==1) return tensor.narrow(1,0,n);
+        auto flat=tensor.reshape({-1});
+        if (tensor.dim()==2) return flat.narrow(0,0,rows).view({cameras,n});
+        const int64_t width=tensor.size(2);
+        return flat.narrow(0,0,rows*width).view({cameras,n,width});
+    };
+    radii=compact(radii); xy=compact(xy); z=compact(z); conic=compact(conic);
+    dirs=compact(dirs); opacity=compact(opacity); counts=compact(counts);
+    std::array<Tensor,4> isects;
+    if (scan_two_stage && rows>=2000000) {
+        isects=encode_two_stage(args,radii,conic.data_ptr<float>(),opacity.data_ptr<float>(),tile,stream,
+                                counts,true,prefix,length,host.data_ptr<int64_t>()[2]);
+    } else {
+        ends=scan_two_stage ? counts.reshape({-1}).cumsum(0,at::kLong) : ends.narrow(0,0,rows);
+        isects=encode_packed(args,radii,conic.data_ptr<float>(),opacity.data_ptr<float>(),tile,stream,
+                             counts,true,ends,length);
+    }
+    return {ids,scales,radii,xy,z,conic,dirs,opacity,isects[0],isects[1],isects[2],isects[3]};
+}
 } // namespace
 
 PYBIND11_MODULE(_lite_raster_project_encode, m) {
+    m.def("project_pending", &project_pending, pybind11::call_guard<pybind11::gil_scoped_release>());
     m.def("binning", &binning, pybind11::call_guard<pybind11::gil_scoped_release>());
     m.def("precise", &project_encode<true>, pybind11::call_guard<pybind11::gil_scoped_release>());
     m.def("bbox", &project_encode<false>, pybind11::call_guard<pybind11::gil_scoped_release>());

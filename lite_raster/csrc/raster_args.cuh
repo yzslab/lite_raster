@@ -26,6 +26,7 @@ struct Args {
     int cameras;
 };
 
+#ifdef __CUDACC__
 // Images are [camera, channel, y, x]. Tile lists and Gaussian IDs already
 // index the whole batch, including HIT, candidate masks and statistics.
 template<int D>
@@ -66,3 +67,4 @@ __device__ __forceinline__ float pixel_depth(float3 plane, float dx, float dy, f
     float slope = __fmaf_rn(plane.x, dx, __fmul_rn(plane.y, dy));
     return __fmul_rn(__fadd_rn(slope, plane.z), ray_z);
 }
+#endif

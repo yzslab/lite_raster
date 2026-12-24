@@ -46,6 +46,20 @@ __global__ void unpack(const uint64_t *packed, int64_t *keys, int *ids, int n, i
              static_cast<int>(key & ((uint64_t(1) << row_bits) - 1));
 }
 
+__global__ void unpack_single(const uint64_t *packed, int *ids, int *offsets,
+                              int n, int row_bits, int depth_bits, int tiles) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const uint64_t key = packed[i];
+    const int shift = row_bits + depth_bits;
+    const int tile = key >> shift;
+    const int previous = i ? int(packed[i-1] >> shift) : -1;
+    ids[i] = int(key & ((uint64_t(1) << row_bits) - 1));
+    for (int t = previous+1; t <= tile; ++t) offsets[t] = i;
+    if (i == n-1)
+        for (int t = tile+1; t < tiles; ++t) offsets[t] = n;
+}
+
 template<bool Precise, bool HaveCounts>
 __global__ void count_fit(int n, TilePairs pairs, const float2 *means, const int *radii,
                           const float *depths, const float *conics, int depth_bits, int *overflow) {
@@ -94,6 +108,13 @@ extern "C" int unpack_packed(const uint64_t *packed, int64_t *keys, int *ids, in
                              int depth_bits, int rows, int tiles_per_camera, cudaStream_t stream) {
     if (n)
         unpack<<<(n - 1) / 256 + 1, 256, 0, stream>>>(packed, keys, ids, n, row_bits, depth_bits, rows, tiles_per_camera);
+    return cudaGetLastError();
+}
+
+extern "C" int unpack_single_offsets(const uint64_t *packed, int *ids, int *offsets,
+                                      int n, int row_bits, int depth_bits, int tiles, cudaStream_t stream) {
+    if (n)
+        unpack_single<<<(n-1)/256+1,256,0,stream>>>(packed,ids,offsets,n,row_bits,depth_bits,tiles);
     return cudaGetLastError();
 }
 

@@ -50,6 +50,9 @@ struct TilePairs {
 extern "C" {
 int projection(const lite_raster::ProjectionArgs*, int, cudaStream_t, bool);
 int projection_adam(const lite_raster::ProjectionArgs*, int, cudaStream_t, bool, const lite_raster::ProjectionStep*);
+int projection_pending(const lite_raster::ProjectionArgs*,const lite_raster::ProjectionStep*,
+                       const int*,const int*,int,int64_t*,cudaStream_t);
+int projection_pending_counts(const int*,const int64_t*,int64_t*,bool,cudaStream_t);
 int intersect_tiles(const lite_raster::TilePairs*, int, const float2*, const int*, const float*, const float*,
                     const int64_t*, cudaStream_t);
 int sort_pairs(void*, size_t*, int64_t*, int64_t*, int*, int*, int, int, int*, cudaStream_t);

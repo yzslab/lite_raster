@@ -105,7 +105,7 @@ class ClusterBounds:
         return self.selected, (len(self.last_rows) + self.size - 1) // self.size
 
     @torch.no_grad()
-    def visible_rows(self, pre, means, scales, eps, updates=(None, None)):
+    def visible_rows(self, pre, means, scales, eps, updates=(None, None), *, pending=False):
         """scales are raw logs. Unrecognized changes trigger a full bounds rebuild."""
         view, intrinsics, (width, height), _ = pre
         b = len(view)
@@ -140,6 +140,9 @@ class ClusterBounds:
                                               2 * self.blocks, 2, width, height, b, eps, pointer(self.visible), self.stream))
                 check_launch(lib.select_blocks(pointer(self.visible), self.blocks, self.n, pointer(self.selected),
                                               pointer(self.count), self.stream))
+            if pending:
+                self.versions, self.last_rows = versions, None
+                return self.selected, self.count
             rows = means.new_empty(int(self.count.item()), dtype=torch.long)
             check_launch(lib.expand_rows(pointer(self.selected), len(rows), pointer(rows), self.stream))
         self.versions, self.last_rows = versions, rows

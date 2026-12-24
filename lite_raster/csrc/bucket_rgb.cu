@@ -21,6 +21,9 @@
 #ifndef HALF_MODE
 #define HALF_MODE 0
 #endif
+#ifndef PACK_HALF2_CONIC
+#define PACK_HALF2_CONIC 0
+#endif
 #ifndef LOG_GRAD
 #define LOG_GRAD 0
 #endif
@@ -57,18 +60,17 @@ struct __align__(16) Splat {
 #endif
 };
 
-__device__ __forceinline__ Splat prepare_splat(Splat s,float xref,float yref) {
+__device__ __forceinline__ Splat prepare_splat(Splat s,float xref,float yref,float3 coeff) {
 #if HALF_MODE > 0
-    constexpr float k=-.7213475204444817f;
+    constexpr float k=Half2PowerScale;
     const float determinant=fmaf(s.q.x,s.q.z,-s.q.y*s.q.y);
     bool safe=s.q.x>0.f && s.q.z>0.f && s.opacity>0.f &&
         determinant>1e-3f*s.q.x*s.q.z && isfinite(s.opacity);
     safe=safe && fabsf(s.xy.x-xref)<4080.f && fabsf(s.xy.y-yref)<4080.f &&
         fabsf(s.q.x)<=1e6f && fabsf(s.q.y)<=1e6f && fabsf(s.q.z)<=1e6f;
     s.power=make_float4(k*s.q.x,k*s.q.y,k*s.q.z,safe?__log2f(s.opacity):CUDART_NAN_F);
-    const float slope=sqrtf(-k*s.q.x), cross=(-k*s.q.y)/slope;
+    const float slope=coeff.x, cross=coeff.y, r=coeff.z;
     const float residual=fmaf(-cross,cross,-k*s.q.z);
-    const float r=sqrtf(fmaxf(residual,0.f));
     const float u0=fmaf(cross,yref-s.xy.y,slope*(xref-s.xy.x)),v0=r*(yref-s.xy.y);
     safe=safe && residual>=0.f && slope<=16.f && fabsf(cross)<=16.f && r<=16.f &&
         fabsf(u0)<=32.f && fabsf(v0)<=32.f;
@@ -335,9 +337,13 @@ __global__ void bucket_forward(BucketArgs data) {
     // The ranges cover the entire overallocated task table without a memset
     // or another device-to-host count. Empty/early-terminated buckets are -1.
     int mx=max(last[0],last[1]);
+#if PACK_HALF2_CONIC && __CUDA_ARCH__ >= 800
+    mx=__reduce_max_sync(All,mx);
+#else
 #pragma unroll
     for (int shift=16;shift;shift>>=1)
         mx=max(mx,__shfl_down_sync(All,mx,shift));
+#endif
     if ((tid&31)==0)
         last_warp[tid>>5]=mx;
     __syncthreads();
@@ -503,9 +509,15 @@ __device__ __forceinline__ float2 bounds(Splat s) {
 }
 
 __device__ __forceinline__ Splat unpack_splat(BucketArgs data,int id,float xref,float yref) {
+#if PACK_HALF2_CONIC
+    const auto p=static_cast<const PackedHalf2Splat*>(data.packed)[id];
+    Splat s{p.xy,p.q,p.rgb,p.opacity,id,{}};
+    s=prepare_splat(s,xref,yref,make_float3(p.slope,p.cross_root.x,p.cross_root.y));
+#else
     const PackedSplat p=static_cast<const PackedSplat*>(data.packed)[id];
     Splat s{p.xy,p.q,p.rgb,p.opacity,p.id,p.support_radius};
-    s=prepare_splat(s,xref,yref);
+    if constexpr (HALF_MODE>0) s=prepare_splat(s,xref,yref,half2_conic(p.q));
+#endif
     if constexpr (HALF_MODE>0) s.support_radius=bounds(s);
     return s;
 }
@@ -513,9 +525,15 @@ __global__ void pack_splats(BucketArgs data) {
     const int id=blockIdx.x*blockDim.x+threadIdx.x;
     if (id>=data.rows) return;
     const Args& a=data.raster;
+#if PACK_HALF2_CONIC
+    static_cast<PackedHalf2Splat*>(data.packed)[id]=
+        make_packed_half2_splat(static_cast<const float2*>(a.in[XY]),static_cast<const float3*>(a.in[Conic]),
+                               static_cast<const float3*>(a.in[Color]),static_cast<const float*>(a.in[Opacity]),id);
+#else
     const auto s=make_packed_splat(static_cast<const float2*>(a.in[XY]),static_cast<const float3*>(a.in[Conic]),
                                    static_cast<const float3*>(a.in[Color]),static_cast<const float*>(a.in[Opacity]),id);
     static_cast<PackedSplat*>(data.packed)[id]=s;
+#endif
 }
 __device__ __forceinline__ float reciprocal(float v) {
     return FAST_RCP ? __fdividef(1.f,v) : 1.f/v;
@@ -593,10 +611,14 @@ template<bool Abs> __device__ __forceinline__ void replay_bucket(
         state[p]=s;
         mx=max(mx,s.last);
     }
+#if PACK_HALF2_CONIC && __CUDA_ARCH__ >= 800
+    mx=__reduce_max_sync(All,mx);
+#else
 #pragma unroll
     for (int shift=16;shift;shift>>=1)
         mx=max(mx,__shfl_down_sync(All,mx,shift));
     mx=__shfl_sync(All,mx,0);
+#endif
     if (mx<begin)
         return;
     const int *ids=static_cast<const int *>(a.in[Ids]);
@@ -608,7 +630,7 @@ template<bool Abs> __device__ __forceinline__ void replay_bucket(
             splats[warp][lane]=s;
             if constexpr (USE_BOUNDS) {
                 const float2 radius=s.support_radius;
-                radii[warp][lane]=radius;
+                if constexpr (!PACK_HALF2_CONIC) radii[warp][lane]=radius;
                 if constexpr (REGION_MASK) {
                     const float ylo=y0+region*(TileHeight/Group)+.5f;
                     const float dx=s.xy.x-fminf(fmaxf(s.xy.x,x0+.5f),x0+TileWidth-.5f);
@@ -631,7 +653,8 @@ template<bool Abs> __device__ __forceinline__ void replay_bucket(
             const Splat s=splats[warp][j];
             const int idx=start-j;
             const float dx=s.xy.x-px;
-            const float2 radius=USE_BOUNDS?radii[warp][j]:make_float2(CUDART_INF_F,CUDART_INF_F);
+            const float2 radius=USE_BOUNDS?(PACK_HALF2_CONIC?s.support_radius:radii[warp][j])
+                                           :make_float2(CUDART_INF_F,CUDART_INF_F);
             Grad grad{};
             bool touched=false;
             if (fabsf(dx)<=radius.x) {
