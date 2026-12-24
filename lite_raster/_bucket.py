@@ -35,6 +35,8 @@ def allocate(xy, ids, width, height, flags, channels, options):
         raise ValueError("Bucket task table exceeds CUDA indexing limits")
     rgb = rgb_specialization(channels, flags)
     fields = 1 if channels > 8 else 1 + channels + bool(flags & 1) + bool(flags & 4) + 3 * bool(flags & 16)
+    if flags & (2 | 64 | 256):
+        fields += 1 + bool(flags & 2) + bool(flags & 64)
     states = torch.empty((slots, 256, fields), device=xy.device,
                          dtype=torch.float16 if rgb and options.half_cache else torch.float32)
     tasks = torch.empty(slots + tiles, dtype=torch.int32, device=xy.device)

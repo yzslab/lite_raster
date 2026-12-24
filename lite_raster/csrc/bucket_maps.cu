@@ -1,9 +1,10 @@
-// Independent non-hard map replay. The forward pass stores transmittance and
+// Independent soft and hard map replay. The forward pass stores transmittance and
 // weighted feature suffixes at bucket boundaries; map derivatives and density
 // statistics reuse the same MapReplay as the chunk scheduler.
 #include <cuda_runtime.h>
 #include <math_constants.h>
 #include "bucket_api.cuh"
+#include "bucket_packed.cuh"
 
 #ifndef BUCKET_SIZE
 #define BUCKET_SIZE 128
@@ -15,17 +16,21 @@ constexpr int F = FLAGS & ((1 << 11) - 1);
 constexpr int Tile = 16, Area = 256, Chunks = 8, Warps = 4, BucketSize = BUCKET_SIZE;
 constexpr unsigned All = 0xffffffffu;
 constexpr bool Inv = F & Inverse, Exp = F & Expected, Med = F & Median, NrmOut = F & Normal;
-constexpr bool Depth = Inv || Exp || Med, PlaneDepth = Depth && (F & Rade);
+constexpr bool HardInv = F & Hard, HardDepthOut = F & HardDepth, HardBlend = HardInv || HardDepthOut || (F & ReturnHardAlpha);
+constexpr bool SoftDepth = Inv || Exp || Med, SoftPlaneDepth = SoftDepth && (F & Rade);
+constexpr bool Depth = SoftDepth || HardInv || HardDepthOut, PlaneDepth = Depth && (F & Rade);
 constexpr int InvField = D, ExpField = D + Inv, NormalField = D + Inv + Exp;
 constexpr int Features = D + Inv + Exp + 3 * NrmOut;
 // High-dimensional feature images would otherwise need a full feature vector
 // for every pixel at every bucket boundary. Build their scalar adjoint suffix
 // in backward, and retain only the boundary T and one scalar per pixel.
 constexpr bool Wide = D > 8;
-constexpr int StateWidth = Wide ? 1 : 1 + Features;
+constexpr int HardFields = HardInv + HardDepthOut;
+constexpr int HardState = Wide ? 1 : 1 + Features;
+constexpr int StateWidth = HardState + (HardBlend ? 1 + HardFields : 0);
+constexpr int Regions = Wide ? 4 : 2, PixelsPerLane = 8 / Regions;
 constexpr bool MaxT = FLAGS & MaxTransmittance, Weight = FLAGS & BlendWeight;
 constexpr bool Moments = FLAGS & (1 << 13), Candidate = FLAGS & (1 << 14);
-static_assert(!(F & (Hard | HardDepth | ReturnHardAlpha)));
 static_assert(BucketSize == 32 || BucketSize == 64 || BucketSize == 128);
 
 #include "raster_replay.cuh"
@@ -33,7 +38,7 @@ static_assert(BucketSize == 32 || BucketSize == 64 || BucketSize == 128);
 #include "bucket_order.cuh"
 
 __device__ __forceinline__ float *checkpoint(BucketArgs data, int slot, int local) {
-    return static_cast<float *>(data.states) + (size_t(slot) * Area + local) * StateWidth;
+    return static_cast<float *>(data.states) + size_t(slot) * Area * StateWidth + local;
 }
 
 __device__ __forceinline__ SplatData load_splat(const Args &a, int id) {
@@ -45,6 +50,29 @@ __device__ __forceinline__ SplatData load_splat(const Args &a, int id) {
     if constexpr (D == 3)
         s.rgb = static_cast<const float3 *>(a.in[Color])[id];
     return s;
+}
+
+struct StagedSplat {
+    SplatData s;
+    float3 depth;
+    float3 normal;
+    float2 radius;
+    float inverse_depth;
+};
+
+__device__ __forceinline__ StagedSplat load_staged(const Args &a, int id) {
+    StagedSplat item{};
+    item.s = load_splat(a, id);
+    item.radius = fp32_support_radius(item.s.q, HardBlend ? fmaxf(1.f, item.s.opacity) : item.s.opacity);
+    if constexpr (PlaneDepth)
+        item.depth = static_cast<const float3 *>(a.in[Plane])[id];
+    else if constexpr (Depth)
+        item.depth.z = static_cast<const float *>(a.in[CenterZ])[id];
+    if constexpr ((Inv || HardInv) && !PlaneDepth)
+        item.inverse_depth = 1.f / (item.depth.z + 1.e-8f);
+    if constexpr (NrmOut)
+        item.normal = static_cast<const float3 *>(a.in[Normals])[id];
+    return item;
 }
 
 __global__ void forward(BucketArgs data) {
@@ -66,25 +94,69 @@ __global__ void forward(BucketArgs data) {
     float t = 1.f, median = 0.f, ray_z = 0.f;
     int last = -1, med_id = -1, written = 0;
     bool done = !inside;
+    float ht = 1.f, hsum[HardFields ? HardFields : 1] = {}, hdelta[HardFields ? HardFields : 1] = {};
+    int hlast = -1, hwritten = 0;
+    bool hdone = !inside;
     if constexpr (PlaneDepth) {
         const auto *k = static_cast<const float *>(a.in[K]);
         const float u = (x + .5f - k[2]) / k[0], v = (y + .5f - k[5]) / k[4];
         ray_z = rsqrtf(1.f + u * u + v * v);
     }
-    __shared__ SplatData splats[Area];
+    __shared__ StagedSplat splats[Area];
     __shared__ int last_warp[Area / 32];
     for (int base = begin; base < end; base += Area) {
         if (__syncthreads_count(!done) == 0) break;
         const int length = min(Area, end - base);
-        if (local < length) splats[local] = load_splat(a, ids[base + local]);
+        if (local < length) splats[local] = load_staged(a, ids[base + local]);
         __syncthreads();
-        for (int j = 0; j < length && !done; ++j) {
-            const int idx = base + j;
-            const SplatData s = splats[j];
+        for (int chunk = 0; chunk < length; chunk += 32) {
+            const int lane = local & 31, warp = local / 32;
+            bool region_hit = chunk + lane < length;
+            if (region_hit) {
+                const StagedSplat candidate = splats[chunk + lane];
+                const float xmin = tx * Tile + .5f, ymin = ty * Tile + 2 * warp + .5f;
+                const float dx = candidate.s.xy.x - fminf(fmaxf(candidate.s.xy.x, xmin), xmin + 15.f);
+                const float dy = candidate.s.xy.y - fminf(fmaxf(candidate.s.xy.y, ymin), ymin + 1.f);
+                region_hit = fabsf(dx) <= candidate.radius.x && fabsf(dy) <= candidate.radius.y;
+            }
+            unsigned hits = __ballot_sync(All, region_hit);
+            for (; hits && !done; hits &= hits - 1) {
+            const int j = chunk + __ffs(hits) - 1, idx = base + j;
+            const StagedSplat item = splats[j];
+            const SplatData s = item.s;
             const float dx = s.xy.x - (x + .5f), dy = s.xy.y - (y + .5f);
+            if (fabsf(dx) > item.radius.x || fabsf(dy) > item.radius.y) continue;
             const float sigma = sigma_at(s.q, dx, dy);
             if (sigma >= 0.f) {
-                const float alpha = fminf(LITE_RASTER_ALPHA_CAP, s.opacity * __expf(-sigma));
+                const float fall = __expf(-sigma);
+                const float alpha = fminf(LITE_RASTER_ALPHA_CAP, s.opacity * fall);
+                if constexpr (HardBlend) {
+                    const float ha = fminf(.999f, fall);
+                    if (!hdone && ha >= 1.f / 255.f) {
+                        const float next = ht * (1.f - ha);
+                        if (next <= 1.e-4f) {
+                            hdone = true;
+                        } else {
+                            const float w = ht * ha;
+                            float z = 0.f;
+                            if constexpr (PlaneDepth)
+                                z = pixel_depth(item.depth, dx, dy, ray_z);
+                            else if constexpr (Depth)
+                                z = item.depth.z;
+                            if constexpr (HardInv) {
+                                const float inv_z = PlaneDepth ? (z > 1.e-8f ? 1.f / z : 0.f) : item.inverse_depth;
+                                hsum[0] += w * inv_z;
+                                hdelta[0] += w * inv_z;
+                            }
+                            if constexpr (HardDepthOut) {
+                                hsum[HardInv] += w * z;
+                                hdelta[HardInv] += w * z;
+                            }
+                            ht = next;
+                            hlast = idx;
+                        }
+                    }
+                }
                 if (alpha >= 1.f / 255.f) {
                     const float next = t * (1.f - alpha);
                     if (next <= 1.e-4f) {
@@ -93,17 +165,22 @@ __global__ void forward(BucketArgs data) {
                         const float w = t * alpha;
                         float z = 0.f;
                         if constexpr (PlaneDepth)
-                            z = pixel_depth(static_cast<const float3 *>(a.in[Plane])[s.id], dx, dy, ray_z);
+                            z = pixel_depth(item.depth, dx, dy, ray_z);
                         else if constexpr (Depth)
-                            z = static_cast<const float *>(a.in[CenterZ])[s.id];
+                            z = item.depth.z;
                         #pragma unroll (D>0 && D<=8 ? D : 1)
                         for (int c = 0; c < D; ++c) {
-                            const float value = static_cast<const float *>(a.in[Color])[int64_t(s.id) * D + c];
+                            float value;
+                            if constexpr (D == 3) {
+                                const float values[3] = {s.rgb.x, s.rgb.y, s.rgb.z};
+                                value = values[c];
+                            } else
+                                value = static_cast<const float *>(a.in[Color])[int64_t(s.id) * D + c];
                             sum[c] += w * value;
                             if constexpr (!Wide) delta[c] += w * value;
                         }
                         if constexpr (Inv) {
-                            const float inv_z = PlaneDepth ? (z > 1.e-8f ? 1.f / z : 0.f) : 1.f / (z + 1.e-8f);
+                            const float inv_z = PlaneDepth ? (z > 1.e-8f ? 1.f / z : 0.f) : item.inverse_depth;
                             sum[InvField] += w * inv_z;
                             if constexpr (!Wide) delta[InvField] += w * inv_z;
                         }
@@ -112,7 +189,7 @@ __global__ void forward(BucketArgs data) {
                             if constexpr (!Wide) delta[ExpField] += w * z;
                         }
                         if constexpr (NrmOut) {
-                            const float3 normal = static_cast<const float3 *>(a.in[Normals])[s.id];
+                            const float3 normal = item.normal;
                             const float values[3] = {normal.x, normal.y, normal.z};
                             #pragma unroll
                             for (int c = 0; c < 3; ++c) {
@@ -131,28 +208,56 @@ __global__ void forward(BucketArgs data) {
                     }
                 }
             }
-            if (!done && (idx - begin + 1) % BucketSize == 0 && idx + 1 < end) {
+            }
+            const int idx = base + chunk + 31;
+            const bool boundary = chunk + 31 < length && (idx - begin + 1) % BucketSize == 0 && idx + 1 < end;
+            if (!done && boundary) {
                 float *dst = checkpoint(data, slot_base + written++, local);
                 dst[0] = t;
                 if constexpr (!Wide) {
                     #pragma unroll
                     for (int c = 0; c < Features; ++c) {
-                        dst[c + 1] = delta[c];
+                        dst[Area * (c + 1)] = delta[c];
                         delta[c] = 0.f;
                     }
+                }
+            }
+            if constexpr (HardBlend) if (!done && !hdone && boundary) {
+                float *dst = checkpoint(data, slot_base + hwritten++, local);
+                dst[Area * HardState] = ht;
+                #pragma unroll
+                for (int c = 0; c < HardFields; ++c) {
+                    dst[Area * (HardState + 1 + c)] = hdelta[c];
+                    hdelta[c] = 0.f;
                 }
             }
         }
     }
     if (inside) {
+        if constexpr (HardBlend) {
+            for (int i = hwritten - 1; i >= 0; --i) {
+                float *dst = checkpoint(data, slot_base + i, local);
+                #pragma unroll
+                for (int c = 0; c < HardFields; ++c) {
+                    const float value = dst[Area * (HardState + 1 + c)];
+                    dst[Area * (HardState + 1 + c)] = hdelta[c];
+                    hdelta[c] += value;
+                }
+            }
+            static_cast<int *>(a.cache[LastHard])[pixel] = hlast;
+            static_cast<float *>(a.cache[HardTrans])[pixel] = ht;
+            if constexpr (HardInv) static_cast<float *>(a.out[HardInvZ])[pixel] = hsum[0];
+            if constexpr (HardDepthOut) static_cast<float *>(a.out[HardZ])[pixel] = hsum[HardInv];
+            if constexpr (F & ReturnHardAlpha) static_cast<float *>(a.out[HardAlpha])[pixel] = 1.f - ht;
+        }
         // Replace local weighted contributions with the weighted suffix. This
         // avoids subtracting normalized outputs or nearly equal cumulative colors.
         if constexpr (!Wide) for (int i = written - 1; i >= 0; --i) {
             float *dst = checkpoint(data, slot_base + i, local);
             #pragma unroll
             for (int c = 0; c < Features; ++c) {
-                const float value = dst[c + 1];
-                dst[c + 1] = delta[c];
+                const float value = dst[Area * (c + 1)];
+                dst[Area * (c + 1)] = delta[c];
                 delta[c] += value;
             }
         }
@@ -178,7 +283,7 @@ __global__ void forward(BucketArgs data) {
             write_normal(a.out[Nrm], pixel, area, n);
         }
     }
-    int mx = last;
+    int mx = HardBlend ? max(last, hlast) : last;
     #pragma unroll
     for (int d = 16; d; d >>= 1) mx = max(mx, __shfl_down_sync(All, mx, d));
     if ((local & 31) == 0) last_warp[local / 32] = mx;
@@ -193,7 +298,7 @@ __global__ void forward(BucketArgs data) {
 
 template<bool Enabled=Wide> __global__ void wide_suffix(BucketArgs data) {
     if constexpr (Enabled) {
-        using Replay=MapReplay<D,F,false,false,false,false>;
+        using Replay=MapReplay<D,F & ~(Hard | HardDepth | ReturnHardAlpha),false,false,false,false>;
         __shared__ typename Replay::Pixels pixels;
         __shared__ SplatData splats[Area];
         Args a=data.raster;
@@ -225,9 +330,9 @@ template<bool Enabled=Wide> __global__ void wide_suffix(BucketArgs data) {
                             dot+=static_cast<const float*>(a.dout[RGB])[c*area+pixel]*
                                  static_cast<const float*>(a.in[Color])[int64_t(s.id)*D+c];
                         float z=0.f;
-                        if constexpr (PlaneDepth) z=pixel_depth(static_cast<const float3*>(a.in[Plane])[s.id],dx,dy,pixels.ray_z[local]);
-                        else if constexpr (Depth) z=static_cast<const float*>(a.in[CenterZ])[s.id];
-                        if constexpr (Inv) dot+=pixels.inv[local]*(PlaneDepth?(z>1.e-8f?1.f/z:0.f):1.f/(z+1.e-8f));
+                        if constexpr (SoftPlaneDepth) z=pixel_depth(static_cast<const float3*>(a.in[Plane])[s.id],dx,dy,pixels.ray_z[local]);
+                        else if constexpr (SoftDepth) z=static_cast<const float*>(a.in[CenterZ])[s.id];
+                        if constexpr (Inv) dot+=pixels.inv[local]*(SoftPlaneDepth?(z>1.e-8f?1.f/z:0.f):1.f/(z+1.e-8f));
                         if constexpr (Exp) dot+=pixels.expected[local]*z;
                         if constexpr (NrmOut) dot+=dot3(pixels.normals[local],static_cast<const float3*>(a.in[Normals])[s.id]);
                         delta+=t*alpha*dot;
@@ -250,19 +355,117 @@ template<bool Enabled=Wide> __global__ void wide_suffix(BucketArgs data) {
     }
 }
 
+template<int N,int Delta> __device__ __forceinline__ float reduce_fields(const float (&values)[N],int lane) {
+    if constexpr (Delta==1) {
+        static_assert(N==1);
+        return values[0]+__shfl_xor_sync(All,values[0],1);
+    } else {
+        constexpr int Half=N/2,Next=(N+1)/2;
+        float merged[Next];
+        const bool upper=(lane&Delta)!=0;
+        #pragma unroll
+        for (int j=0;j<Half;++j) {
+            const float own=upper?values[j+Half]:values[j];
+            const float other=upper?values[j]:values[j+Half];
+            merged[j]=own+__shfl_xor_sync(All,other,Delta);
+        }
+        if constexpr (N&1)
+            merged[Next-1]=values[N-1]+__shfl_xor_sync(All,values[N-1],Delta);
+        return reduce_fields<Next,Delta/2>(merged,lane);
+    }
+}
+
+template<bool Abs, typename Replay>
+__device__ __forceinline__ void flush_maps(Args &a, Replay &r, const typename Replay::Pixels &p,
+                                          const SplatData &s, int lane) {
+    constexpr bool Fused = D == 3 || (D == 0 && HardBlend);
+    if constexpr (Fused) {
+        // Keep the fixed three depth slots of the RGB-without-normals layout.
+        constexpr bool FixedDepthSlots = D == 3 && !NrmOut;
+        constexpr int DepthFirst = 6 + D;
+        constexpr int DepthSlots = FixedDepthSlots || PlaneDepth ? 3 : int(Depth);
+        constexpr int CenterDepthField = DepthFirst + (FixedDepthSlots ? 2 : 0);
+        constexpr int NormalFirst = DepthFirst + DepthSlots, AbsFirst = NormalFirst + 3 * NrmOut;
+        static_assert(!Fused || AbsFirst <= 15);
+
+        r.blend_stats.flush(a, s.id);
+        if constexpr (Moments) {
+            #pragma unroll
+            for (int i = 0; i < 6; ++i)
+                warp_add(static_cast<float *>(a.moments) + 6 * s.id + i, r.stats[i]);
+        }
+        float values[16] = {r.xy.x, r.xy.y, r.conic.x, r.conic.y, r.conic.z, r.opacity};
+        if constexpr (D == 3) {
+            values[6] = r.colors[0];
+            values[7] = r.colors[1];
+            values[8] = r.colors[2];
+        }
+        if constexpr (PlaneDepth) {
+            values[DepthFirst] = r.dz_sum.x;
+            values[DepthFirst + 1] = r.dz_sum.y;
+            values[DepthFirst + 2] = r.dz_sum.z;
+        } else if constexpr (Depth) {
+            values[CenterDepthField] = r.dz_sum.z;
+        }
+        if constexpr (NrmOut) {
+            values[NormalFirst] = r.dn_sum.x;
+            values[NormalFirst + 1] = r.dn_sum.y;
+            values[NormalFirst + 2] = r.dn_sum.z;
+        }
+        if constexpr (Abs) {
+            values[AbsFirst] = r.absolute.x;
+            // RGB, RaDe, normals and AbsGrad together need 17 fields.
+            if constexpr (AbsFirst + 1 < 16)
+                values[AbsFirst + 1] = r.absolute.y;
+            else
+                warp_add(static_cast<float *>(a.absgrad) + 2 * s.id + 1, r.absolute.y);
+        }
+
+        const float value = reduce_fields<16,16>(values, lane);
+        if (lane & 1) return;
+        const int field = lane >> 1;
+        float *dst = nullptr;
+        if (field < 2) dst = static_cast<float *>(a.din[XY]) + 2 * s.id + field;
+        else if (field < 5) dst = static_cast<float *>(a.din[Conic]) + 3 * s.id + field - 2;
+        else if (field == 5) dst = static_cast<float *>(a.din[Opacity]) + s.id;
+        else if constexpr (D == 3) {
+            if (field < DepthFirst) dst = static_cast<float *>(a.din[Color]) + 3 * s.id + field - 6;
+        }
+        if constexpr (PlaneDepth) {
+            if (field >= DepthFirst && field < NormalFirst)
+                dst = static_cast<float *>(a.din[Plane]) + 3 * s.id + field - DepthFirst;
+        } else if constexpr (Depth) {
+            if (field == CenterDepthField) dst = static_cast<float *>(a.din[CenterZ]) + s.id;
+        }
+        if constexpr (NrmOut) {
+            if (field >= NormalFirst && field < AbsFirst)
+                dst = static_cast<float *>(a.din[Normals]) + 3 * s.id + field - NormalFirst;
+        }
+        if constexpr (Abs) {
+            if (field >= AbsFirst && field < AbsFirst + 2)
+                dst = static_cast<float *>(a.absgrad) + 2 * s.id + field - AbsFirst;
+        }
+        if (dst) atomicAdd(dst, value);
+    } else {
+        r.flush(a, p, s);
+    }
+}
+
 template<bool Abs>
 __global__ void backward(BucketArgs data, int tasks, int tw, int th) {
-    using Replay = MapReplay<D, F, Abs, Moments, MaxT, Weight>;
-    __shared__ typename Replay::Pixels pixels;
-    __shared__ SplatData staged[Warps][32];
+    using Replay = MapReplay<D, F, Abs, Moments, MaxT, Weight, Wide ? 256 : PixelsPerLane, true, true>;
+    typename Replay::Pixels private_pixels;
+    __shared__ typename Replay::Pixels shared_pixels;
+    typename Replay::Pixels &pixels = Wide ? shared_pixels : private_pixels;
+    __shared__ StagedSplat staged[Warps][32];
     const int lane = threadIdx.x, warp = threadIdx.y, nt = tw * th;
     const auto *offsets = static_cast<const int *>(data.raster.in[Offsets]);
     const auto *ids = static_cast<const int *>(data.raster.in[Ids]);
     for (;;) {
         int work = lane == 0 ? atomicAdd(data.counter, 1) : 0;
         work = __shfl_sync(All, work, 0);
-        if (work >= tasks * 4) return;
-        const int task = work / 4, region = work % 4, tile = data.tasks[task];
+        if (work >= tasks * Regions) return;
+        const int task = work / Regions, region = work % Regions, tile = data.tasks[task];
         if (tile < 0) continue;
         Args a = data.raster;
         bucket_camera_images<D>(a, tile / nt);
@@ -270,34 +473,52 @@ __global__ void backward(BucketArgs data, int tasks, int tw, int th) {
         const int tile_begin = offsets[tile], tile_end = tile + 1 == nt * a.cameras ? a.count : offsets[tile + 1];
         const int group = task - tile - tile_begin / BucketSize;
         const int begin = tile_begin + group * BucketSize, end = min(begin + BucketSize, tile_end);
-        int last[2] = {-1, -1}, mx = -1;
+        constexpr bool NeedSoft = !HardBlend || D > 0 || SoftDepth || NrmOut || (F & ReturnAlpha) || Moments || MaxT || Weight;
+        int last[PixelsPerLane], mx = -1;
         #pragma unroll
-        for (int p = 0; p < 2; ++p) {
-            const int local = (region * 2 + p) * 32 + lane, k = (warp * 2 + p) * 32 + lane;
+        for (int p = 0; p < PixelsPerLane; ++p) {
+            const int local = (region * PixelsPerLane + p) * 32 + lane, k = Wide ? (warp * PixelsPerLane + p) * 32 + lane : p;
             const int x = x0 + local % Tile, y = y0 + local / Tile;
+            last[p] = -1;
             if (x >= a.width || y >= a.height) continue;
-            last[p] = static_cast<const int *>(a.cache[Last])[y * a.width + x];
+            const int soft_last = NeedSoft ? static_cast<const int *>(a.cache[Last])[y * a.width + x] : -1;
+            int hard_last = -1;
+            if constexpr (HardBlend)
+                hard_last = static_cast<const int *>(a.cache[LastHard])[y * a.width + x];
+            last[p] = max(soft_last, hard_last);
             if (last[p] < begin) continue;
             Replay::initialize(a, pixels, k, x, y);
-            if (last[p] >= end) {
+            if constexpr (HardBlend && !NeedSoft) pixels.last[k] = -1;
+            if (soft_last >= end) {
                 const float *src = checkpoint(data, tile_begin / BucketSize + group, local);
                 pixels.trans[k] = src[0];
                 float suffix = pixels.suffix[k];
                 if constexpr (Wide) suffix+=data.wide_suffix[size_t(tile_begin/BucketSize+group)*Area+local];
                 else {
                     #pragma unroll
-                    for (int c = 0; c < D; ++c) suffix += pixels.colors[c][k] * src[1 + c];
-                    if constexpr (Inv) suffix += pixels.inv[k] * src[1 + InvField];
-                    if constexpr (Exp) suffix += pixels.expected[k] * src[1 + ExpField];
+                    for (int c = 0; c < D; ++c) suffix += pixels.colors[c][k] * src[Area * (1 + c)];
+                    if constexpr (Inv) suffix += pixels.inv[k] * src[Area * (1 + InvField)];
+                    if constexpr (Exp) suffix += pixels.expected[k] * src[Area * (1 + ExpField)];
                     if constexpr (NrmOut) {
                         const float3 g = pixels.normals[k];
-                        suffix += dot3(g, {src[1 + NormalField], src[2 + NormalField], src[3 + NormalField]});
+                        suffix += dot3(g, {src[Area * (1 + NormalField)], src[Area * (2 + NormalField)], src[Area * (3 + NormalField)]});
                     }
                 }
                 pixels.suffix[k] = suffix;
                 // Initialize's alpha (and normalization) term used final T, as
                 // desired for the adjoint of contributions behind this bucket.
             }
+            if constexpr (HardBlend) if (hard_last >= end) {
+                const float *src = checkpoint(data, tile_begin / BucketSize + group, local);
+                pixels.hard_trans[k] = src[Area * HardState];
+                float suffix = pixels.hard_suffix[k];
+                if constexpr (HardInv)
+                    suffix += pixels.hard_inv[k] * src[Area * (HardState + 1)];
+                if constexpr (HardDepthOut)
+                    suffix += pixels.hard_z[k] * src[Area * (HardState + 1 + HardInv)];
+                pixels.hard_suffix[k] = suffix;
+            }
+            pixels.suffix[k] /= pixels.trans[k];
             mx = max(mx, last[p]);
         }
         #pragma unroll
@@ -306,20 +527,33 @@ __global__ void backward(BucketArgs data, int tasks, int tw, int th) {
         if (mx < begin) continue;
         for (int start = min(end - 1, mx); start >= begin; start -= 32) {
             const int count = min(32, start - begin + 1);
-            if (lane < count) staged[warp][lane] = load_splat(a, ids[start - lane]);
+            bool region_hit = false;
+            if (lane < count) {
+                const StagedSplat item = load_staged(a, ids[start - lane]);
+                staged[warp][lane] = item;
+                const float2 radius = item.radius;
+                const float ylo = y0 + region * (Tile / Regions) + .5f;
+                const float dx = item.s.xy.x - fminf(fmaxf(item.s.xy.x, x0 + .5f), x0 + 15.5f);
+                const float dy = item.s.xy.y - fminf(fmaxf(item.s.xy.y, ylo), ylo + Tile / Regions - 1.f);
+                region_hit = fabsf(dx) <= radius.x && fabsf(dy) <= radius.y;
+            }
+            const unsigned hits = __ballot_sync(All, region_hit);
             __syncwarp();
-            for (int j = 0; j < count; ++j) {
-                const SplatData s = staged[warp][j];
+            for (unsigned pending = hits; pending; pending &= pending - 1) {
+                const int j = __ffs(pending) - 1;
+                const StagedSplat item = staged[warp][j];
+                const SplatData s = item.s;
                 const int idx = start - j;
                 Replay replay{};
                 bool visited = false;
                 #pragma unroll
-                for (int p = 0; p < 2; ++p) {
+                for (int p = 0; p < PixelsPerLane; ++p) {
                     if (last[p] < idx) continue;
-                    const int local = (region * 2 + p) * 32 + lane, k = (warp * 2 + p) * 32 + lane;
-                    replay.visit(a, pixels, s, k, idx, s.xy.x - (x0 + local % Tile + .5f),
-                                 s.xy.y - (y0 + local / Tile + .5f));
-                    visited = true;
+                    const int local = (region * PixelsPerLane + p) * 32 + lane, k = Wide ? (warp * PixelsPerLane + p) * 32 + lane : p;
+                    const float dx = s.xy.x - (x0 + local % Tile + .5f);
+                    const float dy = s.xy.y - (y0 + local / Tile + .5f);
+                    if (fabsf(dx) > item.radius.x || fabsf(dy) > item.radius.y) continue;
+                    visited |= replay.visit(a, pixels, s, k, idx, dx, dy, item.depth, item.normal, item.inverse_depth);
                 }
                 if (__any_sync(All, visited)) {
                     if constexpr (Candidate) {
@@ -327,7 +561,7 @@ __global__ void backward(BucketArgs data, int tasks, int tw, int th) {
                             warp_add(static_cast<float *>(a.absgrad) + 2 * s.id, replay.absolute.x);
                             warp_add(static_cast<float *>(a.absgrad) + 2 * s.id + 1, replay.absolute.y);
                         }
-                    } else replay.flush(a, pixels, s);
+                    } else flush_maps<Abs>(a, replay, pixels, s, lane);
                 }
             }
             __syncwarp();

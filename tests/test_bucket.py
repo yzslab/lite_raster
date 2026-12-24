@@ -1,4 +1,4 @@
-"""Bucket boundaries, paired RGB arithmetic and all non-hard output adjoints."""
+"""Bucket checkpoints, paired RGB arithmetic and mixed-map adjoints."""
 import unittest
 
 import torch
@@ -124,7 +124,7 @@ class BucketReplay(unittest.TestCase):
                         self.assertTrue(torch.isfinite(t).all())
             self.assertLessEqual(half[2][-2].amax().item(), 1.0)
 
-    def test_empty_and_hard_fallback(self):
+    def test_empty_and_hard_maps(self):
         for b in (1, 4):
             for n, flags in ((0, Mode.ALPHA | Mode.HIT), (13, Mode.HARD | Mode.HARD_DEPTH | Mode.HARD_ALPHA)):
                 scene = self.scene(b, 3, n)
@@ -134,6 +134,44 @@ class BucketReplay(unittest.TestCase):
                     for a, c in zip(reference, actual):
                         if a is not None:
                             torch.testing.assert_close(a, c, rtol=4e-4, atol=2e-5)
+
+    def test_native_hard_alpha_uses_its_own_cap(self):
+        inputs, intrinsics, offsets, ids = self.scene(1, 0, 1)
+        xy, conic, opacity, color, z, plane, normal, bg = inputs
+        xy.fill_(.5)
+        opacity.fill_(1.)
+        out = single.rasterize(
+            xy, conic, opacity, color, z, plane, normal, bg,
+            intrinsics, offsets[:1, :1], ids[:1], (1, 1), Mode.ALPHA | Mode.HARD_ALPHA,
+            backward_impl="bucket", bucket_alpha_cap=.99,
+        )
+        torch.testing.assert_close(out.alpha, torch.full_like(out.alpha, .99))
+        torch.testing.assert_close(out.hard_alpha, torch.full_like(out.hard_alpha, .999))
+
+    def test_hard_depth_only_crosses_checkpoints(self):
+        # Ordinary alpha is below threshold for every splat. The hard chain
+        # still has contributors in each of the four buckets.
+        n = 97
+        device = "cuda"
+        xy = torch.tensor([[3.5, 1.5]], device=device).repeat(n, 1).requires_grad_()
+        conics = torch.tensor([[1., 0., 1.]], device=device).repeat(n, 1).requires_grad_()
+        opacity = torch.full((n,), .1, device=device, requires_grad=True)
+        depth = torch.linspace(1., 3., n, device=device, requires_grad=True)
+        intrinsics = torch.eye(3, device=device)
+        offsets = torch.zeros((1, 1), device=device, dtype=torch.int32)
+        ids = torch.arange(n, device=device, dtype=torch.int32)
+        results = []
+        for impl in ("chunk", "bucket"):
+            out = single.rasterize(
+                xy, conics, opacity, None, depth, None, None, None,
+                intrinsics, offsets, ids, (1, 1), Mode.HARD_DEPTH,
+                backward_impl=impl, bucket_size=32,
+            )
+            grads = torch.autograd.grad(out.hard_depth.sum(), (xy, conics, opacity, depth))
+            self.assertTrue(torch.all(grads[-1] > 0))
+            results.append((out.hard_depth, *grads))
+        for ref, actual in zip(*results):
+            torch.testing.assert_close(actual, ref, rtol=4e-4, atol=2e-5)
 
     def test_wide_features_repeated_backward(self):
         scene = self.scene(1,513,129)

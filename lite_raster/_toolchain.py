@@ -24,7 +24,7 @@ _INCLUDES = {
     "raster": ("raster_args.cuh",),
     "warp_backward": ("raster_args.cuh",),
     "chunk_backward": ("raster_args.cuh", "chunk_maps.cuh", "raster_replay.cuh"),
-    "bucket_maps": ("raster_args.cuh", "chunk_maps.cuh", "raster_replay.cuh", "bucket_api.cuh", "bucket_order.cuh"),
+    "bucket_maps": ("raster_args.cuh", "chunk_maps.cuh", "raster_replay.cuh", "bucket_api.cuh", "bucket_order.cuh", "bucket_packed.cuh"),
     "bucket_rgb": ("raster_args.cuh", "bucket_api.cuh", "bucket_order.cuh", "bucket_packed.cuh"),
     "fused_projection": ("pinhole.cuh", "rade_geometry.cuh", "adam.cuh", "rounding.cuh", "projection_api.h", "tile_intersections.cuh"),
     "intersections": ("tile_intersections.cuh", "projection_api.h", "packed_sort.cuh", "two_stage_sort.cuh"),

@@ -12,7 +12,7 @@ __device__ void warp_add(float *dst, float value) {
         atomicAdd(dst, value);
 }
 
-template <int D, int F, bool Abs, bool Moments, bool MaxT, bool Weight> struct MapReplay {
+template <int D, int F, bool Abs, bool Moments, bool MaxT, bool Weight, int Slots = 256, bool Staged = false, bool NormalizedSuffix = false> struct MapReplay {
     static constexpr bool hard = F & (Hard | HardDepth | ReturnHardAlpha);
     static constexpr bool depth = F & (Inverse | Expected | Median | Hard | HardDepth);
     static constexpr bool plane_depth = depth && (F & Rade);
@@ -20,16 +20,16 @@ template <int D, int F, bool Abs, bool Moments, bool MaxT, bool Weight> struct M
     static constexpr bool wide = D > 8;
 
     struct Pixels {
-        float trans[256], suffix[256];
-        int last[hard ? 256 : 1], hard_last[hard ? 256 : 1];
-        float hard_trans[hard ? 256 : 1], hard_suffix[hard ? 256 : 1];
-        float inv[(F & Inverse) ? 256 : 1], expected[(F & Expected) ? 256 : 1];
-        float hard_inv[(F & Hard) ? 256 : 1], hard_z[(F & HardDepth) ? 256 : 1];
-        float median[(F & Median) ? 256 : 1], ray_z[plane_depth ? 256 : 1];
-        int median_id[(F & Median) ? 256 : 1];
-        float3 normals[normal ? 256 : 1];
-        float colors[D && !wide ? D : 1][D && !wide ? 256 : 1];
-        int image_index[wide ? 256 : 1];
+        float trans[Slots], suffix[Slots];
+        int last[hard ? Slots : 1], hard_last[hard ? Slots : 1];
+        float hard_trans[hard ? Slots : 1], hard_suffix[hard ? Slots : 1];
+        float inv[(F & Inverse) ? Slots : 1], expected[(F & Expected) ? Slots : 1];
+        float hard_inv[(F & Hard) ? Slots : 1], hard_z[(F & HardDepth) ? Slots : 1];
+        float median[(F & Median) ? Slots : 1], ray_z[plane_depth ? Slots : 1];
+        int median_id[(F & Median) ? Slots : 1];
+        float3 normals[normal ? Slots : 1];
+        float colors[D && !wide ? D : 1][D && !wide ? Slots : 1];
+        int image_index[wide ? Slots : 1];
     };
 
     static __device__ int initialize(const Args &a, Pixels &p, int k, int x, int y) {
@@ -99,31 +99,31 @@ template <int D, int F, bool Abs, bool Moments, bool MaxT, bool Weight> struct M
     float colors[D && !wide ? D : 1] = {}, weights[wide ? Chunks : 1] = {};
     BlendStats<MaxT, Weight> blend_stats;
 
-    __device__ void visit(const Args &a, Pixels &p, const SplatData &s, int k, int idx, float dx, float dy) {
+    __device__ bool visit(const Args &a, Pixels &p, const SplatData &s, int k, int idx, float dx, float dy, float3 depth_data = {}, float3 normal_data = {}, float inverse_data = 0.f) {
         const float sigma = sigma_at(s.q, dx, dy);
         if (sigma < 0.f)
-            return;
+            return false;
         const float fall = __expf(-sigma), raw = s.opacity * fall;
         const float alpha = fminf(LITE_RASTER_ALPHA_CAP, raw), ha = fminf(.999f, fall);
         const bool valid = (!hard || idx <= p.last[k]) && alpha >= 1.f / 255.f;
         const bool hard_valid = hard && idx <= p.hard_last[k] && ha >= 1.f / 255.f;
         if (!valid && !hard_valid)
-            return;
+            return false;
 
         float3 plane = {};
         float z = 0.f, inv = 0.f;
         if constexpr (plane_depth) {
-            plane = static_cast<const float3 *>(a.in[Plane])[s.id];
+            plane = Staged ? depth_data : static_cast<const float3 *>(a.in[Plane])[s.id];
             z = pixel_depth(plane, dx, dy, p.ray_z[k]);
         } else if constexpr (depth)
-            z = static_cast<const float *>(a.in[CenterZ])[s.id];
+            z = Staged ? depth_data.z : static_cast<const float *>(a.in[CenterZ])[s.id];
         if constexpr (F & (Inverse | Hard))
-            inv = plane_depth ? (z > 1e-8f ? 1.f / z : 0.f) : 1.f / (z + 1e-8f);
+            inv = plane_depth ? (z > 1e-8f ? 1.f / z : 0.f) : (Staged ? inverse_data : 1.f / (z + 1e-8f));
 
         const float qx = s.q.x * dx + s.q.y * dy, qy = s.q.y * dx + s.q.z * dy;
         float ds = 0.f, dz = 0.f;
         if (valid) {
-            const float ra = 1.f / (1.f - alpha);
+            const float ra = NormalizedSuffix ? __fdividef(1.f, 1.f - alpha) : 1.f / (1.f - alpha);
             p.trans[k] *= ra;
             const float w = p.trans[k] * alpha;
             blend_stats.visit(p.trans[k], w);
@@ -145,7 +145,7 @@ template <int D, int F, bool Abs, bool Moments, bool MaxT, bool Weight> struct M
                 weights[k / 32] = w;
             if constexpr (normal) {
                 const float3 dn = p.normals[k];
-                dot += dot3(static_cast<const float3 *>(a.in[Normals])[s.id], dn);
+                dot += dot3(Staged ? normal_data : static_cast<const float3 *>(a.in[Normals])[s.id], dn);
                 dn_sum.x += w * dn.x;
                 dn_sum.y += w * dn.y;
                 dn_sum.z += w * dn.z;
@@ -161,8 +161,15 @@ template <int D, int F, bool Abs, bool Moments, bool MaxT, bool Weight> struct M
             if constexpr (F & Median)
                 if (idx == p.median_id[k])
                     dz += p.median[k];
-            const float da = p.trans[k] * dot - p.suffix[k] * ra;
-            p.suffix[k] += w * dot;
+            float da;
+            if constexpr (NormalizedSuffix) {
+                const float delta = dot - p.suffix[k];
+                da = p.trans[k] * delta;
+                p.suffix[k] = fmaf(alpha, delta, p.suffix[k]);
+            } else {
+                da = p.trans[k] * dot - p.suffix[k] * ra;
+                p.suffix[k] += w * dot;
+            }
             if (raw <= LITE_RASTER_ALPHA_CAP) {
                 const float dop = fall * da;
                 opacity += dop;
@@ -229,6 +236,7 @@ template <int D, int F, bool Abs, bool Moments, bool MaxT, bool Weight> struct M
             dz_sum.z += dz * p.ray_z[k];
         } else if constexpr (depth)
             dz_sum.z += dz;
+        return true;
     }
 
     __device__ void flush(const Args &a, const Pixels &p, const SplatData &s) {

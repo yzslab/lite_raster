@@ -227,9 +227,9 @@ def rasterize(
     "chunk" for chunk-scheduled gradients of all image outputs with optional
     AbsGrad and position moments. Candidate-only AbsGrad uses its dedicated
     warp kernel. These three share the forward pass. "bucket" uses paired
-    checkpoint forward and backward kernels for non-hard outputs, with an
+    checkpoint forward and backward kernels for all image outputs, with an
     optional Half2 alpha calculation and compressed cache for RGB/alpha.
-    Requests containing hard maps use the established chunk implementation.
+    Hard depth, hard inverse depth and hard alpha use the FP32 map kernels.
 
     Full chunk or bucket backward can attach either or both blend statistics to xy.
     Set the corresponding keyword or set xy.compute_max_transmittance and
@@ -261,8 +261,6 @@ def _rasterize(xy, conics, opacity, colors, z, planes, normals, background, K, o
     w, h = size
     if backward_impl == "bucket":
         bucket_options.validate()
-        if flags & (Mode.HARD | Mode.HARD_DEPTH | Mode.HARD_ALPHA):
-            backward_impl = "chunk"
     elif backward_impl not in _BACKWARD_SOURCES:
         raise ValueError("backward_impl must be 'pixel', 'warp', 'chunk' or 'bucket'")
     if (xy.ndim != (3 if batched else 2) or xy.shape[-1] != 2 or not xy.is_cuda
