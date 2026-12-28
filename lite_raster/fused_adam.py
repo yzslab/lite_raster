@@ -183,7 +183,7 @@ class BackwardAdam:
                 self.bounds_updates[name] = (ref(param), param._version - 1, param._version, row_ref)
 
 
-def project_pending_rgb(ctx, bounds, pre, raw, adam, spec, tile, updates, *, onesweep=False):
+def project_pending_rgb(ctx, bounds, pre, raw, adam, spec, tile, updates, *, onesweep=False, compact_box_mult=1.):
     """Run the direct RGB projection with device-side candidate row counts."""
     view, K, _, center = pre
     w, h, eps, clip, _ = spec
@@ -191,7 +191,7 @@ def project_pending_rgb(ctx, bounds, pre, raw, adam, spec, tile, updates, *, one
     clusters, count = bounds.visible_rows(pre, raw[0], raw[1], eps, updates, pending=True)
     ids, scales, radii, xy, z, conic, dirs, opacity, *isects = _extension(
         gpu_cc(raw[0].device), bounds.opacity_aware_radius).project_pending(
-            raw, view, K, center, clusters, count, bounds.size, w, h, eps, clip, tile_shape(tile), onesweep)
+            raw, view, K, center, clusters, count, bounds.size, w, h, eps, clip, tile_shape(tile), onesweep, compact_box_mult)
     bounds.last_rows = ids
     empty = scales.new_empty(0)
     ctx.spec, ctx.adam = spec, adam
@@ -204,7 +204,7 @@ def project_pending_rgb(ctx, bounds, pre, raw, adam, spec, tile, updates, *, one
 class _ProjectAdam(torch.autograd.Function):
     @staticmethod
     def forward(ctx, ids, means, log_scales, quats, logits, view, K, center, spec, compensate, adam,
-                chained_isect, tile_size, sort, isect_sort, opacity_aware_radius=False, omit_keys=False):
+                chained_isect, tile_size, sort, isect_sort, opacity_aware_radius=False, omit_keys=False, compact_box_mult=1.):
         ctx.set_materialize_grads(False)
         raw = means, log_scales, quats, logits
         if adam.fused_gather:
@@ -237,7 +237,7 @@ class _ProjectAdam(torch.autograd.Function):
                                            sort=sort, isect_sort=isect_sort,
                                            raw=raw if adam.fused_gather else None, ids=ids, lengths=length,
                                            recompute=adam.recompute_geometry, fuse_count=adam.fuse_tile_count,
-                                           opacity_aware_radius=opacity_aware_radius, omit_keys=omit_keys)
+                                           opacity_aware_radius=opacity_aware_radius, omit_keys=omit_keys, compact_box_mult=compact_box_mult)
         ctx.spec, ctx.adam = spec, adam
         radii, xy, _, conic, _, _, _, comp = outputs[:8]
         ctx.save_for_backward(ids, alpha, length, *inputs, radii, conic, comp, *raw)
@@ -254,7 +254,7 @@ class _ProjectAdam(torch.autograd.Function):
 def project_adam(pre, ids, means, scales, rotations, opacities, adam, *, eps, radius_clip,
                  compensate=False, planes=False, normals=False, legacy=False, isect_tile_size=None,
                  chained_isect=None, sort_direction=None, sort_keys=None, isect_sort="pairs",
-                 opacity_aware_radius=False, omit_keys=False):
+                 opacity_aware_radius=False, omit_keys=False, compact_box_mult=1.):
     """Gather raw rows, project and return the opacity consumed by tile encoding and blending.
 
     With omit_keys, chained intersections return an empty int64 tensor in the keys slot.
@@ -265,7 +265,8 @@ def project_adam(pre, ids, means, scales, rotations, opacities, adam, *, eps, ra
         pre, ids, means, scales, rotations, opacities, adam, eps=eps, radius_clip=radius_clip,
         compensate=compensate, planes=planes, normals=normals, legacy=legacy,
         isect_tile_size=isect_tile_size, chained_isect=chained_isect, sort_direction=sort_direction,
-        sort_keys=sort_keys, isect_sort=isect_sort, opacity_aware_radius=opacity_aware_radius, omit_keys=omit_keys)
+        sort_keys=sort_keys, isect_sort=isect_sort, opacity_aware_radius=opacity_aware_radius, omit_keys=omit_keys,
+        compact_box_mult=compact_box_mult)
     return (full, plane.squeeze(0) if plane is not None else None, normal.squeeze(0) if normal is not None else None,
             opacity.squeeze(0), scales_out, *tail)
 
@@ -273,7 +274,7 @@ def project_adam(pre, ids, means, scales, rotations, opacities, adam, *, eps, ra
 def project_adam_batch(pre, ids, means, scales, rotations, opacities, adam, *, eps, radius_clip,
                        compensate=False, planes=False, normals=False, legacy=False, isect_tile_size=None,
                        chained_isect=None, sort_direction=None, sort_keys=None, isect_sort="pairs",
-                       opacity_aware_radius=False, omit_keys=False):
+                       opacity_aware_radius=False, omit_keys=False, compact_box_mult=1.):
     """Batched projection with the same intersection return contract as project_adam."""
     _check_rows(ids, means)
     view, K, (w, h), center = pre
@@ -297,7 +298,7 @@ def project_adam_batch(pre, ids, means, scales, rotations, opacities, adam, *, e
     sort = _sort_buffers(sort_direction, sort_keys, means, b, len(ids))
     result = _ProjectAdam.apply(ids, *inputs[:4], *(t.detach().contiguous() for t in inputs[4:]),
                                 (w, h, eps, radius_clip, mode), compensate, adam, chained_isect, tile_size, sort, isect_sort,
-                                opacity_aware_radius, omit_keys)
+                                opacity_aware_radius, omit_keys, compact_box_mult)
     if chained_isect is not None:
         return result[:8], *result[8:12], result[12:]
     return result[:8], *result[8:]

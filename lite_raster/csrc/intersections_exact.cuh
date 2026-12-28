@@ -28,7 +28,7 @@ template<bool Precise, class Writer>
 __device__ int enumerate(TilePairs p, int i, float2 xy, int radius, const float *conic, Writer &writer) {
     if constexpr (Precise)
         return precise_tiles(xy, conic[3*i], conic[3*i+1], conic[3*i+2], p.opacity[i],
-                             p.tile_width_px, p.tile_height_px, p.width, p.height, writer);
+                             p.tile_width_px, p.tile_height_px, p.width, p.height, writer, p.compact_box_mult);
     const float rx = float(radius) / p.tile_width_px, ry = float(radius) / p.tile_height_px;
     const float x = xy.x / p.tile_width_px, y = xy.y / p.tile_height_px;
     int x0 = max(0, min(p.width, __float2int_rd(x - rx))), x1 = max(0, min(p.width, __float2int_ru(x + rx)));

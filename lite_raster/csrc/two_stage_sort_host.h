@@ -36,7 +36,7 @@ std::array<Tensor, 4> encode_two_stage(const ProjectionArgs& args, const Tensor&
     auto ids=at::empty({0},radii.options());
     const float2* xy=static_cast<const float2*>(args.out[1]);
     const float* depths=static_cast<const float*>(args.out[2]);
-    TilePairs pairs{opacity,counts.data_ptr<int>(),nullptr,nullptr,tile[0],tile[1],width,height,args.n,args.sort_keys};
+    TilePairs pairs{opacity,counts.data_ptr<int>(),nullptr,nullptr,tile[0],tile[1],width,height,args.n,args.sort_keys,args.compact_box_mult};
     if (!n) {
         check(two_stage_offsets(nullptr,0,offsets.data_ptr<int>(),tiles,narrow,stream));
         return {counts,keys,ids,offsets};

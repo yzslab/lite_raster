@@ -47,7 +47,7 @@ class ProjectionStep(ct.Structure):
 
 class TilePairs(ct.Structure):
     _fields_ = [(name, P) for name in ("opacity", "counts", "keys", "ids")] + [
-        (name, ct.c_int) for name in ("tile_width_px", "tile_height_px", "width", "height", "points_per_camera")] + [("sort_keys", P)]
+        (name, ct.c_int) for name in ("tile_width_px", "tile_height_px", "width", "height", "points_per_camera")] + [("sort_keys", P), ("compact_box_mult", ct.c_float)]
 
 
 class ProjectionArgs(ct.Structure):
@@ -57,6 +57,7 @@ class ProjectionArgs(ct.Structure):
         ("n", ct.c_int), ("width", ct.c_int), ("height", ct.c_int),
         ("eps", ct.c_float), ("radius_clip", ct.c_float), ("cameras", ct.c_int),
         ("sort_direction", P), ("sort_keys", P), ("tile_counts", P), ("tile_width_px", ct.c_int), ("tile_height_px", ct.c_int),
+        ("compact_box_mult", ct.c_float),
     ]
 
 

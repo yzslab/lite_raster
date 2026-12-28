@@ -22,7 +22,7 @@ std::array<Tensor, 4> encode_packed(const ProjectionArgs &args, const Tensor &ra
         return encode_native(args, radii, conics, opacity, tile, stream, counts, precomputed_ends, precomputed_length);
     const bool have_counts = counts.defined();
     if (!have_counts) counts = at::empty_like(radii);
-    TilePairs pairs{opacity, counts.data_ptr<int>(), nullptr, nullptr, tile[0], tile[1], width, height, args.n, nullptr};
+    TilePairs pairs{opacity, counts.data_ptr<int>(), nullptr, nullptr, tile[0], tile[1], width, height, args.n, nullptr, args.compact_box_mult};
     const auto xy = static_cast<const float2 *>(args.out[1]);
     const auto z = static_cast<const float *>(args.out[2]);
     Tensor ends;

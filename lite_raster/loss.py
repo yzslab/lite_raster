@@ -14,28 +14,30 @@ def _rgb_spec(rgb_diff_loss, lambda_l2):
     return _RGB_MODES[rgb_diff_loss], lambda_l2
 
 
-def _launch(image, target, derivatives, args, weight, rgb_spec, backward):
+def _launch(image, target, derivatives, args, weight, rgb_spec, backward, window_size):
     c, h, w = image.shape
     mode, lambda_l2 = rgb_spec
     pointers = (P * 10)(*map(pointer, (image, target, *derivatives, *args)))
     with torch.cuda.device(image.device):
-        lib = library("joint_loss", gpu_cc(image.device), flags=mode)
+        variant = ("ssim3",) if window_size == 3 else ()
+        lib = library("joint_loss", gpu_cc(image.device), flags=mode, variant=variant)
         check_launch(lib.joint_loss(pointers, h, w, c, weight, lambda_l2, backward, torch.cuda.current_stream().cuda_stream))
 
 
 class _JointLoss(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, image, target, weight, return_pixel_errors, rgb_spec):
+    def forward(ctx, image, target, weight, return_pixel_errors, rgb_spec, window_size=11):
         c, h, w = image.shape
         derivatives = [torch.empty_like(image) for _ in range(3)]
         tiles = image.new_empty((c, (h + 15) // 16, (w + 15) // 16, 2))
         outputs = tuple(image.new_empty(()) for _ in range(3))
         errors = torch.empty_like(image) if return_pixel_errors else None
-        _launch(image, target, derivatives, (tiles, *outputs, errors), weight, rgb_spec, False)
+        _launch(image, target, derivatives, (tiles, *outputs, errors), weight, rgb_spec, False, window_size)
         ctx.save_for_backward(image, target, *derivatives)
         ctx.set_materialize_grads(False)
         ctx.weight = weight
         ctx.rgb_spec = rgb_spec
+        ctx.window_size = window_size
         return (*outputs, errors)
 
     @staticmethod
@@ -45,8 +47,8 @@ class _JointLoss(torch.autograd.Function):
         if grad_errors is not None:
             grad_errors = grad_errors.contiguous()
         _launch(image, target, derivatives, (grad_loss, grad_rgb, grad_ssim, grad_image, grad_errors),
-                ctx.weight, ctx.rgb_spec, True)
-        return grad_image, None, None, None, None
+                ctx.weight, ctx.rgb_spec, True, ctx.window_size)
+        return grad_image, None, None, None, None, None
 
 
 def _planes(image, target):
@@ -61,16 +63,19 @@ def _planes(image, target):
     return image.reshape(c, h, w), target.reshape(c, h, w)
 
 
-def fused_l1_ssim(image, target, weight=0.2, *, return_pixel_errors=False, rgb_diff_loss="l1", lambda_l2=2.5):
-    """Return weighted loss, mean RGB error and mean 11×11 SSIM, optionally followed by the input-shaped error map.
+def fused_l1_ssim(image, target, weight=0.2, *, return_pixel_errors=False, rgb_diff_loss="l1", lambda_l2=2.5,
+                  window_size=11):
+    """Return weighted loss, mean RGB error and mean 3×3 or 11×11 Gaussian SSIM, optionally followed by the input-shaped error map.
 
     For residual d, RGB error is |d| ("l1"), d² ("l2"), or |d| + lambda_l2 * d² ("l1+l2").
     All outputs support gradients with respect to the image. The target is fixed.
     """
+    if window_size not in (3, 11):
+        raise ValueError("SSIM window size must be 3 or 11")
     shape = image.shape
     image, target = _planes(image, target)
     outputs = _JointLoss.apply(image.contiguous(), target.contiguous(), weight, return_pixel_errors,
-                               _rgb_spec(rgb_diff_loss, lambda_l2))
+                               _rgb_spec(rgb_diff_loss, lambda_l2), window_size)
     return (*outputs[:3], outputs[3].reshape(shape)) if return_pixel_errors else outputs[:3]
 
 

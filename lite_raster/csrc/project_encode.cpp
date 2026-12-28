@@ -24,7 +24,7 @@ std::array<Tensor, 4> encode_native(const ProjectionArgs& args, const Tensor& ra
     TORCH_CHECK(int64_t(width) * height * args.cameras <= INT_MAX, "Tile IDs exceed int32");
     const bool have_counts = counts.defined();
     if (!have_counts) counts = at::empty_like(radii);
-    TilePairs pairs{opacity, counts.data_ptr<int>(), nullptr, nullptr, tile[0], tile[1], width, height, args.n, args.sort_keys};
+    TilePairs pairs{opacity, counts.data_ptr<int>(), nullptr, nullptr, tile[0], tile[1], width, height, args.n, args.sort_keys, args.compact_box_mult};
     auto intersect = [&](const int64_t* end_ptr) {
         check(intersect_tiles(&pairs, args.cameras * args.n, static_cast<const float2*>(args.out[1]), radii.data_ptr<int>(),
                               static_cast<const float*>(args.out[2]), conics, end_ptr, stream));
@@ -102,7 +102,7 @@ std::array<Tensor, 4> project_encode(const std::array<Tensor, 6>& inputs, const 
                                     const OptionalTensor& sort_direction, const OptionalTensor& sort_keys,
                                     int w, int h, float eps, float clip, int mode, const std::array<int,2>& tile, int sort_impl,
                                     const std::optional<std::array<Tensor,4>> &raw, const OptionalTensor &ids,
-                                    const OptionalTensor &lengths, bool recompute, bool fuse_count, bool omit_keys) {
+                                    const OptionalTensor &lengths, bool recompute, bool fuse_count, bool omit_keys, float compact_box_mult) {
     c10::cuda::CUDAGuard guard(inputs[0].device());
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
     TORCH_CHECK(inputs[0].size(0) <= INT_MAX && w > 0 && h > 0 && tile[0] > 0 && tile[1] > 0, "Invalid projection dimensions");
@@ -121,6 +121,7 @@ std::array<Tensor, 4> project_encode(const std::array<Tensor, 6>& inputs, const 
     args.h = h;
     args.eps = eps;
     args.clip = clip;
+    args.compact_box_mult = compact_box_mult;
     if (sort_keys) {
         args.sort_direction = sort_direction.value().data_ptr<float>();
         args.sort_keys = reinterpret_cast<uint32_t*>(sort_keys->data_ptr<int>());
@@ -159,7 +160,7 @@ std::array<Tensor, 4> project_encode(const std::array<Tensor, 6>& inputs, const 
 
 std::vector<Tensor> project_pending(const std::array<Tensor,4>& raw,const Tensor& view,const Tensor& K,
                                     const Tensor& center,const Tensor& clusters,const Tensor& row_count,
-                                    int cluster,int w,int h,float eps,float clip,const std::array<int,2>& tile, bool onesweep) {
+                                    int cluster,int w,int h,float eps,float clip,const std::array<int,2>& tile, bool onesweep, float compact_box_mult) {
     c10::cuda::CUDAGuard guard(raw[0].device());
     cudaStream_t stream=c10::cuda::getCurrentCUDAStream();
     const int64_t capacity=raw[0].size(0), cameras=view.size(0), dense=capacity*cameras;
@@ -179,6 +180,7 @@ std::vector<Tensor> project_pending(const std::array<Tensor,4>& raw,const Tensor
     args.out[0]=radii.data_ptr(); args.out[1]=xy.data_ptr(); args.out[2]=z.data_ptr();
     args.out[3]=conic.data_ptr(); args.out[4]=dirs.data_ptr();
     args.n=capacity; args.w=w; args.h=h; args.eps=eps; args.clip=clip; args.cameras=cameras;
+    args.compact_box_mult=compact_box_mult;
     args.tile_counts=counts.data_ptr<int>(); args.tile_width_px=tile[0]; args.tile_height_px=tile[1];
     ProjectionStep step{};
     for (int k=0;k<4;++k) step.raw[k]=raw[k].data_ptr<float>();
@@ -241,7 +243,7 @@ PYBIND11_MODULE(_lite_raster_project_encode, m) {
           pybind11::arg("raw"), pybind11::arg("view"), pybind11::arg("K"), pybind11::arg("center"),
           pybind11::arg("clusters"), pybind11::arg("row_count"), pybind11::arg("cluster"),
           pybind11::arg("w"), pybind11::arg("h"), pybind11::arg("eps"), pybind11::arg("clip"),
-          pybind11::arg("tile"), pybind11::arg("onesweep") = false);
+          pybind11::arg("tile"), pybind11::arg("onesweep") = false, pybind11::arg("compact_box_mult") = 1.f);
     m.def("binning", &binning, pybind11::call_guard<pybind11::gil_scoped_release>());
     m.def("precise", &project_encode<true>, pybind11::call_guard<pybind11::gil_scoped_release>());
     m.def("bbox", &project_encode<false>, pybind11::call_guard<pybind11::gil_scoped_release>());

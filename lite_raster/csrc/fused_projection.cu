@@ -170,8 +170,10 @@ __device__ __forceinline__ void project_view(lite_raster::ProjectionArgs a, Step
         float ext=3.33f;
         if constexpr (fused) {
             const float opacity=(active ? active->alpha : step.alpha[i])*(a.out[Compensation]?compensation:1.f);
-            if (!(opacity>=1.f/255.f)) return;
-            ext=fminf(ext,sqrtf(2.f*__logf(opacity*255.f)));
+            const float compact = a.compact_box_mult;
+            const float alpha_scale = compact < 1.f ? 256.f : 255.f;
+            if (!(opacity >= 1.f / alpha_scale)) return;
+            ext = fminf(ext, sqrtf(fmaxf(0.f, 2.f * compact * __logf(opacity * alpha_scale))));
         }
         const float rx=ceilf(ext*sqrtf(fmaxf(c2[0][0],0.f))),ry=ceilf(ext*sqrtf(fmaxf(c2[1][1],0.f)));
         if (!(rx>0.f && ry>0.f) || (rx<=a.clip && ry<=a.clip) || xy.x+rx<=0 || xy.x-rx>=a.w ||
@@ -201,7 +203,7 @@ __device__ __forceinline__ void project_view(lite_raster::ProjectionArgs a, Step
             CountOnly counter;
             a.tile_counts[i] = lite_raster::precise_tiles(
                 make_float2(xy.x,xy.y), inv[0][0], inv[0][1], inv[1][1], step.opacity[i], a.tile_width_px, a.tile_height_px,
-                (a.w-1)/a.tile_width_px+1, (a.h-1)/a.tile_height_px+1, counter);
+                (a.w-1)/a.tile_width_px+1, (a.h-1)/a.tile_height_px+1, counter, a.compact_box_mult);
         }
         put3(out3(a.out[Direction], i), dir);
         if (a.out[Compensation]) static_cast<float *>(a.out[Compensation])[i] = compensation;

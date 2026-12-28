@@ -94,7 +94,7 @@ def _encode(pre, projection, opacity, tile_size, precise, sort_keys, isect_sort)
             lib = library("intersections", gpu_cc(radii.device))
             stream = torch.cuda.current_stream().cuda_stream
             args = (b*n, *map(pointer, inputs), pointer(conics))
-            pairs = TilePairs(pointer(opacity), pointer(counts), None, None, *grid[0], *grid[1:], n, pointer(sort_keys))
+            pairs = TilePairs(pointer(opacity), pointer(counts), None, None, *grid[0], *grid[1:], n, pointer(sort_keys), 1.)
             check_launch(lib.intersect_tiles(ct.byref(pairs), *args, None, stream))
             ends = counts.reshape(-1).cumsum(0, dtype=torch.int64)
             length = int(ends[-1].item())

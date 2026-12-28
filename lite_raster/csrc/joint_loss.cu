@@ -3,12 +3,18 @@
 #include "rgb_error.cuh"
 
 namespace {
-constexpr int Tile = 16, Radius = 5, Shared = Tile + 2 * Radius;
+#ifdef LITE_RASTER_SSIM3
+constexpr int Radius = 1;
+__constant__ float gaussian[3] = {.307801329123f, .384397341753f, .307801329123f};
+#else
+constexpr int Radius = 5;
 __constant__ float gaussian[11] = {
     .001028380123898387f, .0075987582094967365f, .036000773310661316f, .10936068743467331f,
     .21300552785396576f, .26601171493530273f, .21300552785396576f, .10936068743467331f,
     .036000773310661316f, .0075987582094967365f, .001028380123898387f
 };
+#endif
+constexpr int Tile = 16, Shared = Tile + 2 * Radius;
 
 // One block per channel and output tile. Out-of-image samples, including
 // derivatives outside the loss image, are zero for "same" padding.
@@ -97,14 +103,24 @@ __global__ void image_statistics(const float *image, const float *target, int h,
         const float A = __fmaf_rn(a, a, __fmul_rn(b, b)) + .0001f;
         // Use one rounding for each variance. Reusing a rounded mean square
         // here changes which low-contrast windows cross the SSIM clamp.
+#ifdef LITE_RASTER_SSIM3
+        const float B = __fmaf_rn(-a, a, v[1]) + __fmaf_rn(-b, b, v[3]) + .0009f;
+#else
         const float B = fmaxf(0.f, __fmaf_rn(-a, a, v[1])) + fmaxf(0.f, __fmaf_rn(-b, b, v[3])) + .0009f;
+#endif
         const float C = 2.f*a*b + .0001f;
         const float D = 2.f*(v[4] - a*b) + .0009f;
         const int index = (blockIdx.z * h + y) * w + x;
         // Match the installed fused-ssim convention, including its backward at saturation.
         const float raw = (C * D) / (A * B);
+#ifdef LITE_RASTER_SSIM3
+        const bool saturated = false;
+        const float local_ssim = raw;
+#else
         const bool saturated = raw < -1.f || raw > 1.f;
-        stats = {pixel_error<rgb_loss>(image[index], target[index], lambda_l2), fmaxf(-1.f, fminf(1.f, raw))};
+        const float local_ssim = fmaxf(-1.f, fminf(1.f, raw));
+#endif
+        stats = {pixel_error<rgb_loss>(image[index], target[index], lambda_l2), local_ssim};
         if (errors) errors[index] = stats.x;
         d_mean[index] = saturated ? 0.f : (2.f*b*D) / (A*B) - (2.f*b*C) / (A*B)
                       - (2.f*a*C*D) / (A*A*B) + (2.f*a*C*D) / (A*B*B);

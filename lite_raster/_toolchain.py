@@ -186,6 +186,8 @@ def compiled_path(source, cc, channels=0, flags=0, variant=(), *, tile=DEFAULT_T
                     "-DFAST_RCP=1", "-DREGION_MASK=1"]
         if alpha and alpha[0] != .999:
             options.append(f"-DLITE_RASTER_ALPHA_CAP={alpha[0]}f")
+    elif source == "joint_loss" and variant == ("ssim3",):
+        options.append("-DLITE_RASTER_SSIM3=1")
     elif variant:
         if source not in ("fused_projection", "cluster_cull", "cluster_bounds", "cluster_bounds_cached") or variant != ("opacity_aware",):
             raise ValueError(f"Unsupported specialization for {source}: {variant}")
