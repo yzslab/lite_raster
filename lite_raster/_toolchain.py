@@ -27,6 +27,7 @@ _LOCK_WAIT_SECONDS = 60
 _INCLUDES = {
     "planar_adam_ops": ("planar_adam.cuh", "rounding.cuh"),
     "handhold_geometry_loss": (),
+    "visibility_weights": (),
     "raster": ("raster_args.cuh",),
     "warp_backward": ("raster_args.cuh",),
     "chunk_backward": ("raster_args.cuh", "chunk_maps.cuh", "raster_replay.cuh"),

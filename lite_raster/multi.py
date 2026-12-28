@@ -15,10 +15,12 @@ from .cluster import ClusterBounds, compact_rows, visible_rows
 from .preprocess import compact_geometry, indexed_sh_color, try_update_density_stats
 from .removal import accumulate_rgb_removal
 from .optim import update_rows
+from .visibility_weights import rasterize_to_vis_aware_weights
 
 __all__ = [
     "project",
     "rasterize",
+    "rasterize_to_vis_aware_weights",
     "Mode",
     "RasterResult",
     "isect_encode",

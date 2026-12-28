@@ -79,6 +79,8 @@ def library(source, cc, channels=0, flags=0, variant=(), *, tile=DEFAULT_TILE, f
         lib.encode_offsets.argtypes = [P, ct.c_int, P, ct.c_int, P]
     elif source == "handhold_geometry_loss":
         lib.handhold_pixel_loss.argtypes = [P] * 8 + [ct.c_int] + [ct.c_float] * 3 + [ct.c_bool, ct.c_bool, P]
+    elif source == "visibility_weights":
+        lib.visibility_weights.argtypes = [P] * 9 + [ct.c_int] * 6 + [ct.c_bool, P]
     elif source == "joint_loss":
         lib.joint_loss.argtypes = [ct.POINTER(P), ct.c_int, ct.c_int, ct.c_int, ct.c_float, ct.c_float, ct.c_bool, P]
     elif source == "rgb_removal":
