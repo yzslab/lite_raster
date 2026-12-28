@@ -60,16 +60,35 @@ __device__ __forceinline__ __half2 h2_rcp(__half2 x) {
     return __floats2half2_rn(rx, ry);
 }
 
+// CUDA 11.8 lacks the half2 mask intrinsics. PTX returns 0xffff per true lane.
 __device__ __forceinline__ uint32_t h2_ge_mask(__half2 a, __half2 b) {
+#if CUDART_VERSION >= 12000
     return __hge2_mask(a, b);
+#else
+    uint32_t mask;
+    asm("set.ge.u32.f16x2 %0, %1, %2;" : "=r"(mask) : "r"(half2_bits(a)), "r"(half2_bits(b)));
+    return mask;
+#endif
 }
 
 __device__ __forceinline__ uint32_t h2_lt_mask(__half2 a, __half2 b) {
+#if CUDART_VERSION >= 12000
     return __hlt2_mask(a, b);
+#else
+    uint32_t mask;
+    asm("set.lt.u32.f16x2 %0, %1, %2;" : "=r"(mask) : "r"(half2_bits(a)), "r"(half2_bits(b)));
+    return mask;
+#endif
 }
 
 __device__ __forceinline__ uint32_t h2_gt_mask(__half2 a, __half2 b) {
+#if CUDART_VERSION >= 12000
     return __hgt2_mask(a, b);
+#else
+    uint32_t mask;
+    asm("set.gt.u32.f16x2 %0, %1, %2;" : "=r"(mask) : "r"(half2_bits(a)), "r"(half2_bits(b)));
+    return mask;
+#endif
 }
 
 // Pack (T, r, g, b) into uint2 (8 bytes) using __half, where T and rgb are already scaled by kHalfColorScale.

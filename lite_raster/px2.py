@@ -5,14 +5,15 @@ from functools import lru_cache
 import torch
 
 from ._native import host_extension
-from ._rgb._toolchain import SHARED_CSRC, compiled_path, rgb_compiler
+from ._rgb._toolchain import SHARED_CSRC, compiled_path
+from ._toolchain import _compiler
 from .backend import gpu_cc
 
 
 @lru_cache(None)
 def _extension(cc):
     # Resolve the toolchain on the first load for this architecture.
-    nvcc = rgb_compiler()
+    nvcc = _compiler()
     libraries = tuple(compiled_path(source, cc, nvcc=nvcc) for source in
                       ("px2_autograd_forward", "px2_autograd_backward", "px2_bridge_io"))
     return host_extension("px2_raster_host", cc, libraries, ("px2_bridge.h", "px2_common.cuh"),

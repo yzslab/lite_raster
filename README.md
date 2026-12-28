@@ -21,6 +21,9 @@ Each compilation gets a private `.build-*` directory inside the cache for NVCC's
 
 On a cache miss, workers coordinate by atomically creating a per-specialization `.building` directory. This works across NFS clients and processes accessing the same export directly on the server. The owner removes its marker when finished. If creating it fails, a worker can compile independently. If the marker already exists, a worker waits for the published result or retries acquiring the marker for up to 60 seconds before proceeding independently. A warm cache hit skips this coordination, including any marker left by a killed process.
 
+PX2 in the general renderer uses the same NVCC selection as Bucket. It resolves
+the compiler once per GPU architecture per process. Restart after changing NVCC.
+
 ## Standalone RGB training
 
 `lite_raster.fast_session.create_session` opens an opt-in CUDA Graph session

@@ -21,6 +21,7 @@ class RGBToolchainTest(unittest.TestCase):
             path = self.root / f"cuda-{version}" / "bin" / "nvcc"
             path.parent.mkdir(parents=True)
             path.touch()
+            path.chmod(0o755)
             self.versions[str(path)] = f"Cuda compilation tools, release {version}, V{version}.0".encode()
         self.old = self.root / "cuda-11.8"
         self.environment = {"PATH": str(self.old / "bin"), "CUDA_HOME": str(self.old)}
@@ -61,10 +62,21 @@ class RGBToolchainTest(unittest.TestCase):
         px2._extension.cache_clear()
         self.addCleanup(px2._extension.cache_clear)
         with patch.dict(os.environ, self.environment, clear=True), \
-                patch.object(px2, "rgb_compiler", wraps=_toolchain.rgb_compiler) as compiler, \
+                patch.object(px2, "_compiler", wraps=px2._compiler) as compiler, \
                 patch.object(px2, "compiled_path", side_effect=lambda source, cc, **kw: source), \
                 patch.object(px2, "host_extension") as host:
             extension = px2._extension(89)
             self.assertIs(extension, px2._extension(89))
         compiler.assert_called_once_with()
-        self.assertEqual(host.call_args.kwargs["nvcc"], str(self.root / "cuda-12.9/bin/nvcc"))
+        self.assertEqual(host.call_args.kwargs["nvcc"], str(self.old / "bin/nvcc"))
+
+    def test_px2_accepts_explicit_cuda_13_without_changing_session(self):
+        selected = str(self.root / "cuda-13.2/bin/nvcc")
+        with patch.dict(os.environ, {"LITE_RASTER_NVCC": selected}, clear=True), \
+                patch.object(px2, "compiled_path") as cuda, patch.object(px2, "host_extension") as host:
+            px2._extension.__wrapped__(89)
+            with self.assertRaisesRegex(ValueError, r"13\.2"):
+                _toolchain.rgb_compiler()
+        self.assertEqual(cuda.call_count, 3)
+        self.assertTrue(all(call.kwargs["nvcc"] == selected for call in cuda.call_args_list))
+        self.assertEqual(host.call_args.kwargs["nvcc"], selected)
