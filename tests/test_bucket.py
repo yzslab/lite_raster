@@ -1,5 +1,9 @@
 """Bucket checkpoints, paired RGB arithmetic and mixed-map adjoints."""
 import unittest
+import warnings
+from contextlib import redirect_stdout
+from io import StringIO
+from unittest.mock import patch
 
 import torch
 
@@ -9,6 +13,42 @@ from lite_raster import Mode, multi
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
 class BucketReplay(unittest.TestCase):
+    def test_px2_dispatch_requires_matching_alpha_cap_and_outputs(self):
+        from lite_raster import px2, raster
+
+        for notice in (raster._notice_px2_route, raster._warn_px2_alpha_cap):
+            notice.cache_clear()
+            self.addCleanup(notice.cache_clear)
+
+        inputs, K, offsets, ids = self.scene(4, 3)
+        cases = (
+            (0.99, Mode.ALPHA | Mode.HIT, True),
+            (0.999, Mode.ALPHA | Mode.HIT, False),
+            (0.99, Mode.ALPHA | Mode.EXPECTED, False),
+        )
+        for cap, flags, uses_px2 in cases:
+            console = StringIO()
+            with self.subTest(cap=cap, flags=flags), patch.object(
+                px2, "rasterize_batch", wraps=px2.rasterize_batch,
+            ) as dispatch, redirect_stdout(console), warnings.catch_warnings(record=True) as notices:
+                warnings.simplefilter("always")
+                for _ in range(2):
+                    xy = inputs[0].detach().requires_grad_()
+                    output = multi.rasterize(
+                        xy, *inputs[1:], K, offsets, ids, (19, 21), flags,
+                        backward_impl="px2", bucket_alpha_cap=cap,
+                    )
+                    self.assertIsNotNone(output.alpha)
+                    if flags & Mode.EXPECTED:
+                        self.assertIsNotNone(output.exp_depth)
+                    output.render.sum().backward()
+                    self.assertTrue(torch.isfinite(xy.grad).all())
+                self.assertEqual(dispatch.call_count, 2 if uses_px2 else 0)
+                self.assertEqual(console.getvalue().count("PX2 -> Bucket (requested raster outputs EXPECTED)"),
+                                 int(bool(flags & Mode.EXPECTED)))
+                alpha_notices = [notice for notice in notices if "PX2 requires bucket_alpha_cap=0.99" in str(notice.message)]
+                self.assertEqual(len(alpha_notices), int(cap != .99))
+
     def test_reference_alpha_cap_rgb_and_maps(self):
         for b in (1,4):
             for flags in (Mode.ALPHA, Mode.ALPHA | Mode.EXPECTED):

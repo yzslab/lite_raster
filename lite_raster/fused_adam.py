@@ -26,7 +26,7 @@ class BackwardAdam:
         self.bounds_updates = bounds_updates
         self._pending_geometry = self._pending_colors = None
         self._applied = False
-        self.fused_gather = fused_gather or recompute_geometry or fuse_tile_count
+        self.fused_gather = fused_gather or recompute_geometry
         self.recompute_geometry = recompute_geometry
         self.fuse_tile_count = fuse_tile_count
         self.sh_direction_grad = sh_direction_grad
@@ -183,7 +183,7 @@ class BackwardAdam:
                 self.bounds_updates[name] = (ref(param), param._version - 1, param._version, row_ref)
 
 
-def project_pending_rgb(ctx, bounds, pre, raw, adam, spec, tile, updates):
+def project_pending_rgb(ctx, bounds, pre, raw, adam, spec, tile, updates, *, onesweep=False):
     """Run the direct RGB projection with device-side candidate row counts."""
     view, K, _, center = pre
     w, h, eps, clip, _ = spec
@@ -191,7 +191,7 @@ def project_pending_rgb(ctx, bounds, pre, raw, adam, spec, tile, updates):
     clusters, count = bounds.visible_rows(pre, raw[0], raw[1], eps, updates, pending=True)
     ids, scales, radii, xy, z, conic, dirs, opacity, *isects = _extension(
         gpu_cc(raw[0].device), bounds.opacity_aware_radius).project_pending(
-            raw, view, K, center, clusters, count, bounds.size, w, h, eps, clip, tile_shape(tile))
+            raw, view, K, center, clusters, count, bounds.size, w, h, eps, clip, tile_shape(tile), onesweep)
     bounds.last_rows = ids
     empty = scales.new_empty(0)
     ctx.spec, ctx.adam = spec, adam
@@ -253,22 +253,28 @@ class _ProjectAdam(torch.autograd.Function):
 
 def project_adam(pre, ids, means, scales, rotations, opacities, adam, *, eps, radius_clip,
                  compensate=False, planes=False, normals=False, legacy=False, isect_tile_size=None,
-                 chained_isect=None, sort_direction=None, sort_keys=None, isect_sort="pairs", opacity_aware_radius=False):
-    """Gather raw rows, project and return the opacity consumed by tile encoding and blending."""
+                 chained_isect=None, sort_direction=None, sort_keys=None, isect_sort="pairs",
+                 opacity_aware_radius=False, omit_keys=False):
+    """Gather raw rows, project and return the opacity consumed by tile encoding and blending.
+
+    With omit_keys, chained intersections return an empty int64 tensor in the keys slot.
+    """
     if pre[0].shape[:1] != (1,):
         raise ValueError("Use lite_raster.multi.project_adam for a batch of cameras")
     full, plane, normal, opacity, scales_out, *tail = project_adam_batch(
         pre, ids, means, scales, rotations, opacities, adam, eps=eps, radius_clip=radius_clip,
         compensate=compensate, planes=planes, normals=normals, legacy=legacy,
         isect_tile_size=isect_tile_size, chained_isect=chained_isect, sort_direction=sort_direction,
-        sort_keys=sort_keys, isect_sort=isect_sort, opacity_aware_radius=opacity_aware_radius)
+        sort_keys=sort_keys, isect_sort=isect_sort, opacity_aware_radius=opacity_aware_radius, omit_keys=omit_keys)
     return (full, plane.squeeze(0) if plane is not None else None, normal.squeeze(0) if normal is not None else None,
             opacity.squeeze(0), scales_out, *tail)
 
 
 def project_adam_batch(pre, ids, means, scales, rotations, opacities, adam, *, eps, radius_clip,
                        compensate=False, planes=False, normals=False, legacy=False, isect_tile_size=None,
-                       chained_isect=None, sort_direction=None, sort_keys=None, isect_sort="pairs", opacity_aware_radius=False):
+                       chained_isect=None, sort_direction=None, sort_keys=None, isect_sort="pairs",
+                       opacity_aware_radius=False, omit_keys=False):
+    """Batched projection with the same intersection return contract as project_adam."""
     _check_rows(ids, means)
     view, K, (w, h), center = pre
     n = len(means)
@@ -285,11 +291,13 @@ def project_adam_batch(pre, ids, means, scales, rotations, opacities, adam, *, e
     mode = int(planes) | (int(normals) << 1) | (int(legacy) << 2)
     if chained_isect is None and isect_tile_size is not None:
         chained_isect = "precise"
+    if omit_keys and chained_isect is None:
+        raise ValueError("Omitting keys requires chained intersection encoding")
     tile_size = 16 if isect_tile_size is None else isect_tile_size
     sort = _sort_buffers(sort_direction, sort_keys, means, b, len(ids))
     result = _ProjectAdam.apply(ids, *inputs[:4], *(t.detach().contiguous() for t in inputs[4:]),
                                 (w, h, eps, radius_clip, mode), compensate, adam, chained_isect, tile_size, sort, isect_sort,
-                                opacity_aware_radius)
+                                opacity_aware_radius, omit_keys)
     if chained_isect is not None:
         return result[:8], *result[8:12], result[12:]
     return result[:8], *result[8:]

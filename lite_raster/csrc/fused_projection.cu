@@ -339,7 +339,8 @@ __device__ bool has_projection_gradient(const lite_raster::ProjectionArgs &a,int
     return false;
 }
 
-template<int Mode, bool Back, bool WriteSortKeys, class Step, bool Recompute = false, bool Selective = false, bool Single = false>
+template<int Mode, bool Back, bool WriteSortKeys, class Step, bool Recompute = false,
+         bool Selective = false, bool Single = false, bool Count = false>
 __global__ void project(lite_raster::ProjectionArgs a, Step step) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= a.n) return;
@@ -348,7 +349,7 @@ __global__ void project(lite_raster::ProjectionArgs a, Step step) {
     constexpr bool fused = !std::is_same_v<Step, NoStep>;
     if constexpr (!Back) {
         if constexpr (fused) step.opacity += int64_t(blockIdx.y) * a.n;
-        project_view<Mode, false, WriteSortKeys>(camera_args<WriteSortKeys>(a, blockIdx.y), step, i, gm, gs, gq);
+        project_view<Mode, false, WriteSortKeys, Count>(camera_args<WriteSortKeys>(a, blockIdx.y), step, i, gm, gs, gq);
     } else {
         if constexpr (Recompute && Selective && Single && fused) {
             if (!step.d_scale && !a.out[Compensation] && !a.stats[0] && !a.stats[2] && !a.gv
@@ -494,6 +495,17 @@ void launch(const lite_raster::ProjectionArgs &a, cudaStream_t stream, bool back
                 }
                 return;
             }
+        }
+    }
+    if constexpr (!std::is_same_v<Step, NoStep>) {
+        if (!back && a.tile_counts) {
+            // Prepared parameter rows are shared across the camera grid.
+            const dim3 grid(blocks, a.cameras);
+            if (a.sort_keys)
+                project<Mode, false, true, Step, false, false, false, true><<<grid,128,0,stream>>>(a, step);
+            else
+                project<Mode, false, false, Step, false, false, false, true><<<grid,128,0,stream>>>(a, step);
+            return;
         }
     }
     if (back) {

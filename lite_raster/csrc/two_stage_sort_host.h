@@ -7,6 +7,7 @@ extern "C" int two_stage_depth_sort(void*, size_t*, uint32_t*, uint32_t*, int*, 
 extern "C" int two_stage_scan_rows(void*, size_t*, const int*, const int*, int*, int, cudaStream_t);
 extern "C" int two_stage_emit(const TilePairs*, int, const float2*, const int*, const float*, const int*, const int*, void*, int*, bool, cudaStream_t);
 extern "C" int two_stage_tile_sort(void*, size_t*, void*, void*, int*, int*, int, int, int*, bool, cudaStream_t);
+extern "C" int two_stage_tile_onesweep(void*, size_t*, void*, void*, int*, int*, int, int, int*, bool, cudaStream_t);
 extern "C" int two_stage_offsets(const void*, int, int*, int, bool, cudaStream_t);
 extern "C" int two_stage_restore(const void*, const int*, const float*, const uint32_t*, int, int64_t*, bool, cudaStream_t);
 
@@ -20,7 +21,7 @@ void with_scratch(const Tensor& reference, Launch launch) {
 }
 
 std::array<Tensor, 4> encode_two_stage(const ProjectionArgs& args, const Tensor& radii, const float* conics,
-                             const float* opacity, const std::array<int,2>& tile, cudaStream_t stream, Tensor counts, bool omit_keys=false,Tensor precomputed_prefix={},int64_t precomputed_length=0,int64_t precomputed_visible=0) {
+                             const float* opacity, const std::array<int,2>& tile, cudaStream_t stream, Tensor counts, bool omit_keys=false,Tensor precomputed_prefix={},int64_t precomputed_length=0,int64_t precomputed_visible=0, bool onesweep=false) {
     const int width=(args.w-1)/tile[0]+1, height=(args.h-1)/tile[1]+1;
     TORCH_CHECK(int64_t(width)*height*args.cameras <= INT_MAX, "Tile IDs exceed int32");
     TORCH_CHECK(int64_t(args.n)*args.cameras <= INT_MAX, "Projected row IDs exceed int32");
@@ -73,24 +74,37 @@ std::array<Tensor, 4> encode_two_stage(const ProjectionArgs& args, const Tensor&
                                     reinterpret_cast<uint32_t*>(d1.data_ptr<int>()),r0.data_ptr<int>(),r1.data_ptr<int>(),
                                     visible,&selected,stream);
     });
-    const auto rows=selected?r1:r0;
+    auto rows=selected?r1:r0;
     d0=Tensor(); d1=Tensor(); r0=Tensor(); r1=Tensor(); prefix=Tensor(); totals=Tensor();
     auto starts=at::empty_like(rows);
     with_scratch(radii,[&](void* scratch,size_t* bytes) {
         return two_stage_scan_rows(scratch,bytes,counts.data_ptr<int>(),rows.data_ptr<int>(),starts.data_ptr<int>(),visible,stream);
     });
     auto t0=at::empty({length},radii.options().dtype(narrow?at::kShort:at::kInt));
-    auto t1=at::empty_like(t0);
-    auto i0=at::empty({length},radii.options()), i1=at::empty_like(i0);
+    auto t1=onesweep?Tensor():at::empty_like(t0);
+    auto i0=at::empty({length},radii.options()), i1=onesweep?Tensor():at::empty_like(i0);
     check(two_stage_emit(&pairs,visible,xy,radii.data_ptr<int>(),conics,rows.data_ptr<int>(),starts.data_ptr<int>(),
                          t0.data_ptr(),i0.data_ptr<int>(),narrow,stream));
+    if (onesweep) {
+        // Emit and sort both use this stream, so the scan buffers can be
+        // recycled once emit is enqueued and before allocating sort scratch.
+        rows = Tensor();
+        starts = Tensor();
+        t1 = at::empty_like(t0);
+        i1 = at::empty_like(i0);
+    }
     selected=0;
     with_scratch(radii,[&](void* scratch,size_t* bytes) {
-        return two_stage_tile_sort(scratch,bytes,t0.data_ptr(),t1.data_ptr(),i0.data_ptr<int>(),i1.data_ptr<int>(),
+        const auto sort = onesweep ? two_stage_tile_onesweep : two_stage_tile_sort;
+        return sort(scratch,bytes,t0.data_ptr(),t1.data_ptr(),i0.data_ptr<int>(),i1.data_ptr<int>(),
                                    length,bits,&selected,narrow,stream);
     });
     const auto sorted_tiles=selected?t1:t0;
     ids=selected?i1:i0;
+    if (onesweep) {
+        t0 = Tensor(); t1 = Tensor();
+        i0 = Tensor(); i1 = Tensor();
+    }
     check(two_stage_offsets(sorted_tiles.data_ptr(),length,offsets.data_ptr<int>(),tiles,narrow,stream));
     if (!omit_keys) {
         keys=at::empty({length},radii.options().dtype(at::kLong));

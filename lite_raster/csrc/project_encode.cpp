@@ -69,14 +69,18 @@ std::array<Tensor, 4> encode_native(const ProjectionArgs& args, const Tensor& ra
 #include "packed_sort_host.h"
 
 std::array<Tensor, 4> encode(const ProjectionArgs &args, const Tensor &radii, const float *conics,
-                             const float *opacity, const std::array<int,2>& tile, cudaStream_t stream, int sort_impl, Tensor counts = {}) {
-    const bool omit_keys = sort_impl == 4;
-    if (sort_impl == 3 || omit_keys)
+                             const float *opacity, const std::array<int,2>& tile, cudaStream_t stream, int sort_impl, Tensor counts = {},
+                             bool omit_keys = false) {
+    if (sort_impl == 3)
         sort_impl = args.cameras > 1 && int64_t(args.n)*args.cameras >= 2000000 ? 2 : 1;
-    if (sort_impl == 1) return encode_packed(args, radii, conics, opacity, tile, stream, counts);
-    if (sort_impl == 2) return encode_two_stage(args, radii, conics, opacity, tile, stream, counts, omit_keys);
-    TORCH_CHECK(sort_impl == 0, "Unknown intersection sort implementation");
-    return encode_native(args, radii, conics, opacity, tile, stream, counts);
+    if (sort_impl == 2 || sort_impl == 4)
+        return encode_two_stage(args, radii, conics, opacity, tile, stream, counts, omit_keys, {}, 0, 0, sort_impl == 4);
+    TORCH_CHECK(sort_impl == 0 || sort_impl == 1, "Unknown intersection sort implementation");
+    auto result = sort_impl == 1 ? encode_packed(args, radii, conics, opacity, tile, stream, counts)
+                                 : encode_native(args, radii, conics, opacity, tile, stream, counts);
+    // These encoders use pair keys to compute offsets. Release the storage once consumed.
+    if (omit_keys && result[1].numel()) result[1] = at::empty({0}, result[1].options());
+    return result;
 }
 
 std::array<Tensor, 4> binning(const Tensor &radii, const Tensor &xy, const Tensor &depths,
@@ -98,7 +102,7 @@ std::array<Tensor, 4> project_encode(const std::array<Tensor, 6>& inputs, const 
                                     const OptionalTensor& sort_direction, const OptionalTensor& sort_keys,
                                     int w, int h, float eps, float clip, int mode, const std::array<int,2>& tile, int sort_impl,
                                     const std::optional<std::array<Tensor,4>> &raw, const OptionalTensor &ids,
-                                    const OptionalTensor &lengths, bool recompute, bool fuse_count) {
+                                    const OptionalTensor &lengths, bool recompute, bool fuse_count, bool omit_keys) {
     c10::cuda::CUDAGuard guard(inputs[0].device());
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
     TORCH_CHECK(inputs[0].size(0) <= INT_MAX && w > 0 && h > 0 && tile[0] > 0 && tile[1] > 0, "Invalid projection dimensions");
@@ -147,15 +151,15 @@ std::array<Tensor, 4> project_encode(const std::array<Tensor, 6>& inputs, const 
     if constexpr (Precise) {
         Tensor effective = adam_opacity ? *adam_opacity : alpha.value().reshape_as(*out[0]);
         if (!adam_opacity && out[7]) effective = effective * (*out[7]);
-        return encode(args, *out[0], static_cast<const float*>(args.out[3]), effective.data_ptr<float>(), tile, stream, sort_impl, counts);
+        return encode(args, *out[0], static_cast<const float*>(args.out[3]), effective.data_ptr<float>(), tile, stream, sort_impl, counts, omit_keys);
     } else {
-        return encode(args, *out[0], nullptr, nullptr, tile, stream, sort_impl);
+        return encode(args, *out[0], nullptr, nullptr, tile, stream, sort_impl, {}, omit_keys);
     }
 }
 
 std::vector<Tensor> project_pending(const std::array<Tensor,4>& raw,const Tensor& view,const Tensor& K,
                                     const Tensor& center,const Tensor& clusters,const Tensor& row_count,
-                                    int cluster,int w,int h,float eps,float clip,const std::array<int,2>& tile) {
+                                    int cluster,int w,int h,float eps,float clip,const std::array<int,2>& tile, bool onesweep) {
     c10::cuda::CUDAGuard guard(raw[0].device());
     cudaStream_t stream=c10::cuda::getCurrentCUDAStream();
     const int64_t capacity=raw[0].size(0), cameras=view.size(0), dense=capacity*cameras;
@@ -184,7 +188,7 @@ std::vector<Tensor> project_pending(const std::array<Tensor,4>& raw,const Tensor
 
     // Reuse the ordinary auto-sort threshold. For larger capacity, get the
     // two-stage metadata up front, then select the sorter using the real count.
-    const bool scan_two_stage=cameras>1 && dense>=2000000;
+    const bool scan_two_stage=onesweep || (cameras>1 && dense>=2000000);
     Tensor prefix,ends;
     const int64_t* totals;
     if (scan_two_stage) {
@@ -220,9 +224,9 @@ std::vector<Tensor> project_pending(const std::array<Tensor,4>& raw,const Tensor
     radii=compact(radii); xy=compact(xy); z=compact(z); conic=compact(conic);
     dirs=compact(dirs); opacity=compact(opacity); counts=compact(counts);
     std::array<Tensor,4> isects;
-    if (scan_two_stage && rows>=2000000) {
+    if (onesweep || (scan_two_stage && rows>=2000000)) {
         isects=encode_two_stage(args,radii,conic.data_ptr<float>(),opacity.data_ptr<float>(),tile,stream,
-                                counts,true,prefix,length,host.data_ptr<int64_t>()[2]);
+                                counts,true,prefix,length,host.data_ptr<int64_t>()[2],onesweep);
     } else {
         ends=scan_two_stage ? counts.reshape({-1}).cumsum(0,at::kLong) : ends.narrow(0,0,rows);
         isects=encode_packed(args,radii,conic.data_ptr<float>(),opacity.data_ptr<float>(),tile,stream,
@@ -233,7 +237,11 @@ std::vector<Tensor> project_pending(const std::array<Tensor,4>& raw,const Tensor
 } // namespace
 
 PYBIND11_MODULE(_lite_raster_project_encode, m) {
-    m.def("project_pending", &project_pending, pybind11::call_guard<pybind11::gil_scoped_release>());
+    m.def("project_pending", &project_pending, pybind11::call_guard<pybind11::gil_scoped_release>(),
+          pybind11::arg("raw"), pybind11::arg("view"), pybind11::arg("K"), pybind11::arg("center"),
+          pybind11::arg("clusters"), pybind11::arg("row_count"), pybind11::arg("cluster"),
+          pybind11::arg("w"), pybind11::arg("h"), pybind11::arg("eps"), pybind11::arg("clip"),
+          pybind11::arg("tile"), pybind11::arg("onesweep") = false);
     m.def("binning", &binning, pybind11::call_guard<pybind11::gil_scoped_release>());
     m.def("precise", &project_encode<true>, pybind11::call_guard<pybind11::gil_scoped_release>());
     m.def("bbox", &project_encode<false>, pybind11::call_guard<pybind11::gil_scoped_release>());

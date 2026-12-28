@@ -12,13 +12,13 @@ from ._toolchain import HERE, _compiler, _publish, _version
 
 
 @functools.lru_cache(None)
-def host_extension(name, cc, libraries, headers=(), defines=()):
-    cuda = Path(_compiler()).parents[1]
+def host_extension(name, cc, libraries, headers=(), defines=(), *, source_dir=HERE, link_flags=(), nvcc=None):
+    cuda = Path(nvcc or _compiler()).parents[1]
     torch_root = Path(torch.__file__).resolve().parent
     host = Path(os.getenv("LITE_RASTER_CXX") or os.getenv("CXX") or os.getenv("NVCC_CCBIN") or "c++")
     if host.is_dir():
         host = host / "g++"
-    source = HERE / (name + ".cpp")
+    source = source_dir / (name + ".cpp")
     command = [str(host), "-std=c++17", "-O3", "-shared", "-fPIC", "-fvisibility=hidden",
                f"-D_GLIBCXX_USE_CXX11_ABI={int(torch._C._GLIBCXX_USE_CXX11_ABI)}"]
     command.extend(defines)
@@ -31,10 +31,11 @@ def host_extension(name, cc, libraries, headers=(), defines=()):
                 *(f"-l:{path.name}" for path in libraries),
                 f"-L{torch_root}/lib", "-ltorch_python", "-ltorch_cpu", "-lc10_cuda", "-lc10",
                 f"-L{cuda}/lib64", "-lcudart", f"-Wl,-rpath,{cuda}/lib64"]
+    command.extend(link_flags)
     digest = hashlib.sha256(_version(str(host)))
     digest.update(source.read_bytes())
     for header in headers:
-        digest.update((HERE / header).read_bytes())
+        digest.update((source_dir / header).read_bytes())
     digest.update(repr((command, torch.__version__, torch.version.cuda, sysconfig.get_config_var("SOABI"))).encode())
     target = libraries[0].parent / f"{name}_sm{cc}_{digest.hexdigest()[:24]}.so"
     _publish(target, command)

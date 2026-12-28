@@ -11,7 +11,7 @@ requires-python = ">=3.10"
 dependencies = ["torch"]
 
 [tool.setuptools]
-packages = ["lite_raster"]
+packages = ["lite_raster", "lite_raster._rgb"]
 license-files = ["LICENSE-gsplat", "LICENSE-fused-ssim"]
 
 [tool.setuptools.package-data]
@@ -22,3 +22,4 @@ lite_raster = [
     "csrc/third_party/glm/glm/**/*.inl",
     "csrc/third_party/glm/copying.txt",
 ]
+"lite_raster._rgb" = ["csrc/*.cu", "csrc/*.cuh", "csrc/*.h", "csrc/*.cpp"]

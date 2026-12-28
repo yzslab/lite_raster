@@ -96,7 +96,12 @@ __device__ inline uint32_t accutile_process_tiles(
 
 template<class Writer>
 __device__ inline int precise_tiles(float2 mean2d, float A, float B, float C, float opacity,
+#ifdef LITE_RASTER_RGB_SPECIALIZED_PROJECTION
+                                    int tile_w, int tile_h, int tile_width, int tile_height, Writer &writer,
+                                    float compact_box_mult = 1.0f) {
+#else
                                     int tile_w, int tile_h, int tile_width, int tile_height, Writer &writer) {
+#endif
     // Calculate discriminant
     float disc = B * B - A * C;
 
@@ -105,8 +110,15 @@ __device__ inline int precise_tiles(float2 mean2d, float A, float B, float C, fl
         return 0;
     }
 
+#ifdef LITE_RASTER_RGB_SPECIALIZED_PROJECTION
+    // Threshold: compact_box_mult * 2 * log(opacity * (compact < 1 ? 256 : 255))
+    const float alpha_scale = (compact_box_mult < 1.0f) ? 256.0f : 255.0f;
+    float t = compact_box_mult * 2.0f * logf(opacity * alpha_scale);
+    if (!(t > 0.f)) return 0;
+#else
     // Threshold: opacity * Gaussian = 1 / 255
     float t = 2.0f * log(opacity * 255.0f);
+#endif
 
     float x_term = sqrt(-(B * B * t) / (disc * A));
     x_term = (B < 0) ? x_term : -x_term;

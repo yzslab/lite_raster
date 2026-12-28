@@ -1,5 +1,9 @@
 #pragma once
 // Stable depth-first, tile-second binning using the native precise intersection test.
+#include <thrust/iterator/transform_iterator.h>
+#if CUB_VERSION >= 200300 && defined(LITE_RASTER_STABLE_TILE_SORT)
+#include "stable_tile_sort.cuh"
+#endif
 
 
 namespace {
@@ -145,7 +149,7 @@ extern "C" int two_stage_depth_sort(void* temp, size_t* bytes, uint32_t* k0, uin
 
 extern "C" int two_stage_scan_rows(void* temp, size_t* bytes, const int* counts, const int* rows, int* offsets,
                                    int n, cudaStream_t stream) {
-    cub::TransformInputIterator<int,GetCount,const int*> input(rows,GetCount{counts});
+    auto input = thrust::make_transform_iterator(rows, GetCount{counts});
     return cub::DeviceScan::ExclusiveSum(temp,*bytes,input,offsets,n,stream);
 }
 
@@ -169,6 +173,21 @@ extern "C" int two_stage_tile_sort(void* temp, size_t* bytes, void* k0, void* k1
     return narrow ? sort_tiles<uint16_t>(temp,bytes,k0,k1,r0,r1,n,bits,selected,stream) :
                     sort_tiles<uint32_t>(temp,bytes,k0,k1,r0,r1,n,bits,selected,stream);
 }
+
+#ifdef LITE_RASTER_STABLE_TILE_SORT
+extern "C" int two_stage_tile_onesweep(void* temp, size_t* bytes, void* k0, void* k1, int* r0, int* r1,
+                                       int n, int bits, int* selected, bool narrow, cudaStream_t stream) {
+#if CUB_VERSION >= 200300
+    if (bits <= 20 && n <= (1 << 30) - lite_raster::stable_tiles::Threads * lite_raster::stable_tiles::Items) {
+        using lite_raster::stable_tiles::sort;
+        if (narrow)
+            return sort(temp, bytes, static_cast<uint16_t*>(k0), static_cast<uint16_t*>(k1), r0, r1, n, bits, selected, stream);
+        return sort(temp, bytes, static_cast<uint32_t*>(k0), static_cast<uint32_t*>(k1), r0, r1, n, bits, selected, stream);
+    }
+#endif
+    return two_stage_tile_sort(temp, bytes, k0, k1, r0, r1, n, bits, selected, narrow, stream);
+}
+#endif
 
 extern "C" int two_stage_offsets(const void* keys, int n, int* offsets, int tiles, bool narrow, cudaStream_t stream) {
     if (narrow)

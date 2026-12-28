@@ -25,13 +25,15 @@ CHUNK_BLEND_WEIGHT = 1 << 12
 _LOCK_WAIT_SECONDS = 60
 # Local includes that affect each translation unit. Some .cu files are included as headers.
 _INCLUDES = {
+    "planar_adam_ops": ("planar_adam.cuh", "rounding.cuh"),
+    "handhold_geometry_loss": (),
     "raster": ("raster_args.cuh",),
     "warp_backward": ("raster_args.cuh",),
     "chunk_backward": ("raster_args.cuh", "chunk_maps.cuh", "raster_replay.cuh"),
     "bucket_maps": ("raster_args.cuh", "chunk_maps.cuh", "raster_replay.cuh", "bucket_api.cuh", "bucket_order.cuh", "bucket_packed.cuh", "bucket_tasks.cuh"),
     "bucket_rgb": ("raster_args.cuh", "bucket_api.cuh", "bucket_order.cuh", "bucket_packed.cuh", "bucket_tasks.cuh"),
     "fused_projection": ("pinhole.cuh", "rade_geometry.cuh", "adam.cuh", "rounding.cuh", "projection_api.h", "tile_intersections.cuh"),
-    "intersections": ("tile_intersections.cuh", "projection_api.h", "packed_sort.cuh", "two_stage_sort.cuh"),
+    "intersections": ("intersections_exact.cuh", "tile_intersections.cuh", "projection_api.h", "packed_sort.cuh", "two_stage_sort.cuh", "radix_agents.cuh", "stable_tile_sort.cuh"),
     "tile_loss": ("rgb_error.cuh",),
     "joint_loss": ("rgb_error.cuh",),
     "rgb_removal": ("raster_args.cuh",),
@@ -167,6 +169,11 @@ def compiled_path(source, cc, channels=0, flags=0, variant=(), *, tile=DEFAULT_T
         if forward_strips == 4:
             options.append("-DBUCKET_FORWARD_STRIPS=4")
         size, half, compressed, *alpha = variant
+        if alpha and alpha[-1] == "skip_alpha_adjoint":
+            if source != "bucket_maps":
+                raise ValueError("Skipping the alpha adjoint requires bucket_maps")
+            alpha.pop()
+            options.append("-DBUCKET_SKIP_ALPHA_ADJOINT=1")
         if alpha and alpha[-1] == "half2_conic":
             if source != "bucket_rgb" or not half:
                 raise ValueError("Precomputed conics require the Half2 RGB bucket")
@@ -196,7 +203,7 @@ def compiled_path(source, cc, channels=0, flags=0, variant=(), *, tile=DEFAULT_T
     digest.update(_version(str(host)))
     if source in ("fused_projection", "intersections", "joint_loss"):
         options.append("--use_fast_math")
-    if source == "depth_normal":
+    if source in ("depth_normal", "handhold_geometry_loss"):
         options.append("--fmad=false")
     if source in ("fused_projection", "mcmc_perturb"):
         glm = _glm_include()

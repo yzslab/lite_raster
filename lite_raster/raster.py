@@ -1,5 +1,7 @@
 import ctypes as ct
+import warnings
 from enum import IntFlag
+from functools import lru_cache
 from typing import NamedTuple
 
 import torch
@@ -30,6 +32,19 @@ _BACKWARD_SOURCES = {"pixel": "raster", "warp": "warp_backward", "chunk": "chunk
 _MAP_FLAGS = (Mode.ALPHA, Mode.INVERSE, Mode.HARD, Mode.HARD_ALPHA, Mode.EXPECTED,
               Mode.MEDIAN, Mode.NORMAL, Mode.HARD_DEPTH)  # RasterResult fields between render and hit
 _DEPTH_FLAGS = Mode.INVERSE | Mode.HARD | Mode.HARD_DEPTH | Mode.EXPECTED | Mode.MEDIAN
+
+
+@lru_cache(None)
+def _notice_px2_route(backend, reason):
+    print(f"[lite_raster] PX2 -> {backend} ({reason}).", flush=True)
+
+
+@lru_cache(None)
+def _warn_px2_alpha_cap(alpha_cap):
+    warnings.warn(
+        f"PX2 requires bucket_alpha_cap=0.99. With bucket_alpha_cap={alpha_cap}, falling back to Bucket.",
+        stacklevel=2,
+    )
 
 
 class RasterResult(NamedTuple):
@@ -164,7 +179,12 @@ class _Raster(torch.autograd.Function):
                              if tensor is not None and (i != 7 or ctx.needs_input_grad[7])]
             if flat_gradients:
                 sizes = [tensor.numel() for _, tensor in active_inputs]
-                storage = xy.new_zeros(sum(sizes))
+                if impl == "bucket" and bucket_options.vmm:
+                    from ._vmm import zeros_like_storage
+
+                    storage = zeros_like_storage(xy, sum(sizes))
+                else:
+                    storage = xy.new_zeros(sum(sizes))
                 for (i,tensor), segment in zip(active_inputs, storage.split(sizes)):
                     grads[i] = segment.view_as(tensor)
             else:
@@ -188,10 +208,11 @@ class _Raster(torch.autograd.Function):
             upstream = [out_grads[0].contiguous()]
         else:
             upstream = []
-            for g, img in zip(out_grads, outputs):
+            skip_alpha = impl == "bucket" and _bucket.can_skip_alpha_adjoint(inputs[3].shape[-1], flags)
+            for index, (g, img) in enumerate(zip(out_grads, outputs)):
                 if g is not None:
                     g = g.contiguous()
-                elif img is not None:
+                elif img is not None and not (skip_alpha and index == 1):
                     g = torch.zeros_like(img)
                 upstream.append(g)
         absolute = torch.zeros_like(xy) if getattr(xy, "lite_absgrad", False) or candidates is not None else None
@@ -222,7 +243,7 @@ def rasterize(
     xy, conics, opacity, colors, z, planes, normals, background, K, offsets, ids, size, flags,
     *, backward_impl="warp", compute_max_transmittance=False, compute_blend_weight=False,
     bucket_size=128, bucket_half2=False, bucket_half_cache=False, bucket_lpt=True, bucket_packed=None,
-    flat_gradients=False, bucket_alpha_cap=.999, tile_size=16, bucket_forward_strips=1, bucket_packed_half2=False,
+    flat_gradients=False, bucket_alpha_cap=.999, tile_size=16, bucket_forward_strips=1, bucket_packed_half2=False, bucket_vmm=False,
 ) -> RasterResult:
     """Single pinhole view, float32. Tile size is pixels in (width, height) order.
 
@@ -251,19 +272,19 @@ def rasterize(
     return _rasterize(xy, conics, opacity, colors, z, planes, normals, background, K, offsets, ids, size, flags,
                       backward_impl, compute_max_transmittance, compute_blend_weight, batched=False,
                       bucket_options=_bucket.BucketOptions(bucket_size, bucket_half2, bucket_half_cache, bucket_lpt, bucket_packed,
-                                                           bucket_alpha_cap, bucket_forward_strips, bucket_packed_half2),
+                                                           bucket_alpha_cap, bucket_forward_strips, bucket_packed_half2, bucket_vmm),
                       flat_gradients=flat_gradients, tile_size=tile_size)
 
 
 def rasterize_batch(xy, conics, opacity, colors, z, planes, normals, background, K, offsets, ids, size, flags,
                     *, backward_impl="warp", compute_max_transmittance=False, compute_blend_weight=False,
                     bucket_size=128, bucket_half2=False, bucket_half_cache=False, bucket_lpt=True, bucket_packed=None,
-                    flat_gradients=False, bucket_alpha_cap=.999, tile_size=16, bucket_forward_strips=1, bucket_packed_half2=False):
+                    flat_gradients=False, bucket_alpha_cap=.999, tile_size=16, bucket_forward_strips=1, bucket_packed_half2=False, bucket_vmm=False):
     """Rasterize [B,N,2] projected centers into contiguous [B,C,H,W] images."""
     return _rasterize(xy, conics, opacity, colors, z, planes, normals, background, K, offsets, ids, size, flags,
                       backward_impl, compute_max_transmittance, compute_blend_weight, batched=True,
                       bucket_options=_bucket.BucketOptions(bucket_size, bucket_half2, bucket_half_cache, bucket_lpt, bucket_packed,
-                                                           bucket_alpha_cap, bucket_forward_strips, bucket_packed_half2),
+                                                           bucket_alpha_cap, bucket_forward_strips, bucket_packed_half2, bucket_vmm),
                       flat_gradients=flat_gradients, tile_size=tile_size)
 
 
@@ -271,6 +292,9 @@ def _rasterize(xy, conics, opacity, colors, z, planes, normals, background, K, o
                backward_impl, compute_max_transmittance, compute_blend_weight, batched, bucket_options, flat_gradients, tile_size):
     w, h = size
     tile = raster_tile_shape(tile_size)
+    px2_requested = backward_impl == "px2"
+    if px2_requested:
+        backward_impl = "bucket"
     if backward_impl == "bucket":
         bucket_options.validate(tile)
     elif backward_impl not in _BACKWARD_SOURCES:
@@ -320,6 +344,34 @@ def _rasterize(xy, conics, opacity, colors, z, planes, normals, background, K, o
         raise ValueError("At most 513 feature channels are supported")
     if max(w*h*max(3, channels), b*n*max(6, channels)) >= 2**31:
         raise ValueError("Image or feature array exceeds CUDA indexing limits")
+    if px2_requested:
+        extra_outputs = Mode(flags) & ~(Mode.ALPHA | Mode.HIT)
+        if bucket_options.alpha_cap != .99:
+            _warn_px2_alpha_cap(bucket_options.alpha_cap)
+        elif extra_outputs:
+            _notice_px2_route("Bucket", f"requested raster outputs {extra_outputs.name}")
+        elif channels != 3:
+            _notice_px2_route("Bucket", f"PX2 requires three RGB channels, got {channels}")
+        elif tile not in ((16, 8), (16, 16)):
+            _notice_px2_route("Bucket", f"PX2 requires 16x8 or 16x16 tiles, got {tile_w}x{tile_h}")
+        elif (compute_max_transmittance or compute_blend_weight
+                or getattr(xy, "compute_max_transmittance", False)
+                or getattr(xy, "compute_blend_weight", False)):
+            _notice_px2_route("Bucket", "requested blend statistics")
+        elif getattr(xy, "auxiliary_absgrad_candidates", None) is not None:
+            _notice_px2_route("Bucket", "requested candidate-only AbsGrad")
+        else:
+            from . import px2
+
+            feature(K, (3, 3))
+            launch = px2.rasterize_batch if batched else px2.rasterize
+            images = launch(xy, feature(conics, (n, 3)), feature(opacity, (n,)), feature(colors, (n, 3)),
+                            feature(background, (3,), required=False), offsets.reshape(*prefix, *grid), ids,
+                            size, tile_height=tile_h, return_hit=bool(flags & Mode.HIT))
+            rgb, alpha, *hit = images
+            return RasterResult(rgb, alpha if flags & Mode.ALPHA else None, None, None, None, None, None, None, None,
+                                hit[0] if hit else None)
+
     if background is None:
         background = xy.new_zeros(channels)
     active_depth = flags & _DEPTH_FLAGS

@@ -21,6 +21,34 @@ Each compilation gets a private `.build-*` directory inside the cache for NVCC's
 
 On a cache miss, workers coordinate by atomically creating a per-specialization `.building` directory. This works across NFS clients and processes accessing the same export directly on the server. The owner removes its marker when finished. If creating it fails, a worker can compile independently. If the marker already exists, a worker waits for the published result or retries acquiring the marker for up to 60 seconds before proceeding independently. A warm cache hit skips this coordination, including any marker left by a killed process.
 
+## Standalone RGB training
+
+`lite_raster.fast_session.create_session` opens an opt-in CUDA Graph session
+with its own model storage and optimizer. The Bicycle 999-step configuration
+was validated on an RTX 4090 with NVCC 12.9. The fixed RGB profile needs
+NVCC from CUDA 12.3–12.9 and recommends CUDA 12.9 or 12.8. Set
+`LITE_RASTER_NVCC` to pin the compiler. Otherwise the session checks
+`CUDA_HOME`, `CUDA_PATH`, `PATH`, and versioned `/usr/local/cuda-*`
+installations for a compatible compiler. RGB builds share the renderer's
+cache settings.
+The general project trainer uses the project renderer described below.
+Select the GPU with `CUDA_VISIBLE_DEVICES` and keep CUDA device 0 current
+while using the session. Native training supports batches of 1, 2 or 4 RGB
+views, SH degrees 0 through 3, and up to 8 image levels.
+The low-level density routines expect source indices from the current active
+model rows. Validate caller-generated row indices before submitting a rebind.
+
+Reserve workload recording with `record_workload(steps)` before launching
+training. Before exporting the model, check the rows for all submitted steps
+in `workload()` and require a matching step number in column 0 and zero
+overflow flags in column 3. The fast path uses fixed pair capacity
+(`configure_pair_growth(False)`). To recover from intersection or large-task
+workspace overflow in scheduled training, enable
+`configure_capacity_retry(True)` before training. `run_range` then grows
+the workspace and replays the range from the first overflowed step.
+With fixed capacity and retry disabled, increase the relevant workspace
+and restart if a step overflows.
+
 ## Project renderer
 
 Select `internal.renderers.lite_raster_renderer.LiteRasterRenderer` as `model.renderer.class_path`. It supports a single pinhole camera and `block_size: 16`. The defaults use fused projection, warp raster backward and fused RGB SH, with anti-aliasing off. Fused SH propagates gradients to the coefficients. Set `rade: true` to render per-pixel RaDe depth and unit normals. The basic mode preserves the length of the alpha-blended normal vector. Both modes sort by Gaussian center Z.

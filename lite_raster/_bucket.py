@@ -17,6 +17,7 @@ class BucketOptions(NamedTuple):
     alpha_cap: float = .999
     forward_strips: int = 1
     packed_half2: bool = False
+    vmm: bool = False
 
     def validate(self, tile=DEFAULT_TILE):
         if self.size not in (32, 64, 128):
@@ -32,6 +33,12 @@ def rgb_specialization(channels, flags):
     # RGB, alpha and HIT share the fast two-pixel kernel. Other maps use the
     # full FP32 map replay, including when approximate RGB arithmetic is enabled.
     return channels == 3 and not flags & (2047 ^ (128 | 512))
+
+
+def can_skip_alpha_adjoint(channels, flags):
+    # RGB+expected-depth can return alpha for downstream use independently
+    # of whether the loss differentiates through that image.
+    return channels == 3 and bool(flags & 4) and bool(flags & 128)
 
 
 def allocate(xy, ids, width, height, flags, channels, options, tile=DEFAULT_TILE):
@@ -77,6 +84,8 @@ def launch(args, xy, channels, flags, cache, options, backward, tile=DEFAULT_TIL
         variant += (options.alpha_cap,)
     if rgb and options.packed_half2:
         variant += ("half2_conic",)
+    if backward and can_skip_alpha_adjoint(channels, flags) and not args.upstream[1]:
+        variant += ("skip_alpha_adjoint",)
     lib = library(source, gpu_cc(xy.device), channels, flags, variant, tile=tile,
                   forward_strips=options.forward_strips)
     check_launch(lib.bucket_launch(ct.byref(data), torch.cuda.current_stream().cuda_stream, backward))

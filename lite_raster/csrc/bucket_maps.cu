@@ -10,10 +10,16 @@
 #ifndef BUCKET_SIZE
 #define BUCKET_SIZE 128
 #endif
+#ifndef BUCKET_SKIP_ALPHA_ADJOINT
+#define BUCKET_SKIP_ALPHA_ADJOINT 0
+#endif
 
 namespace {
 constexpr int D = CHANNELS;
 constexpr int F = FLAGS & ((1 << 11) - 1);
+// Keep forward flags and checkpoint strides even when the loss did not use
+// one of the rendered images.
+constexpr int AdjointFlags = BUCKET_SKIP_ALPHA_ADJOINT ? F & ~ReturnAlpha : F;
 constexpr int Area = TileArea, Warps = 4, BucketSize = BUCKET_SIZE;
 constexpr unsigned All = 0xffffffffu;
 constexpr bool Inv = F & Inverse, Exp = F & Expected, Med = F & Median, NrmOut = F & Normal;
@@ -22,6 +28,11 @@ constexpr bool SoftDepth = Inv || Exp || Med, SoftPlaneDepth = SoftDepth && (F &
 constexpr bool Depth = SoftDepth || HardInv || HardDepthOut, PlaneDepth = Depth && (F & Rade);
 constexpr int InvField = D, ExpField = D + Inv, NormalField = D + Inv + Exp;
 constexpr int Features = D + Inv + Exp + 3 * NrmOut;
+// RGB plus expected depth can use the FP32 RGB prefix checkpoint. The final
+// unnormalized depth follows from the rendered depth and final transmittance.
+constexpr bool Prefix = D == 3 && Exp && !Inv && !Med && !NrmOut && !HardBlend;
+// No backward task consumes the weighted prefix of the first bucket.
+constexpr bool SkipFirstDelta = D == 3 && Exp;
 // High-dimensional feature images would otherwise need a full feature vector
 // for every pixel at every bucket boundary. Build their scalar adjoint suffix
 // in backward, and retain only the boundary T and one scalar per pixel.
@@ -116,6 +127,7 @@ template<int Strips> __global__ void forward(BucketArgs data) {
         if (thread < length) splats[thread] = load_staged(a, ids[base + thread]);
         __syncthreads();
         for (int chunk = 0; chunk < length; chunk += 32) {
+            const bool keep_delta = !Prefix && (!SkipFirstDelta || base + chunk - begin >= BucketSize);
             const int lane = local & 31, warp = local / 32;
             bool region_hit = chunk + lane < length;
             if (region_hit) {
@@ -127,100 +139,98 @@ template<int Strips> __global__ void forward(BucketArgs data) {
             }
             unsigned hits = __ballot_sync(All, region_hit);
             for (; hits && !done; hits &= hits - 1) {
-            const int j = chunk + __ffs(hits) - 1, idx = base + j;
-            const StagedSplat item = splats[j];
-            const SplatData s = item.s;
-            const float dx = s.xy.x - (x + .5f), dy = s.xy.y - (y + .5f);
-            if (fabsf(dx) > item.radius.x || fabsf(dy) > item.radius.y) continue;
-            const float sigma = sigma_at(s.q, dx, dy);
-            if (sigma >= 0.f) {
+                const int j = chunk + __ffs(hits) - 1, idx = base + j;
+                const StagedSplat item = splats[j];
+                const SplatData s = item.s;
+                const float dx = s.xy.x - (x + .5f), dy = s.xy.y - (y + .5f);
+                if (fabsf(dx) > item.radius.x || fabsf(dy) > item.radius.y) continue;
+                const float sigma = sigma_at(s.q, dx, dy);
+                if (!(sigma >= 0.f)) continue;
                 const float fall = __expf(-sigma);
                 const float alpha = fminf(LITE_RASTER_ALPHA_CAP, s.opacity * fall);
-                if constexpr (HardBlend) {
-                    const float ha = fminf(.999f, fall);
-                    if (!hdone && ha >= 1.f / 255.f) {
-                        const float next = ht * (1.f - ha);
-                        if (next <= 1.e-4f) {
-                            hdone = true;
-                        } else {
-                            const float w = ht * ha;
-                            float z = 0.f;
-                            if constexpr (PlaneDepth)
-                                z = pixel_depth(item.depth, dx, dy, ray_z);
-                            else if constexpr (Depth)
-                                z = item.depth.z;
-                            if constexpr (HardInv) {
-                                const float inv_z = PlaneDepth ? (z > 1.e-8f ? 1.f / z : 0.f) : item.inverse_depth;
-                                hsum[0] += w * inv_z;
-                                hdelta[0] += w * inv_z;
-                            }
-                            if constexpr (HardDepthOut) {
-                                hsum[HardInv] += w * z;
-                                hdelta[HardInv] += w * z;
-                            }
-                            ht = next;
-                            hlast = idx;
-                        }
+                const float next = t * (1.f - alpha);
+                bool soft_accept = alpha >= 1.f / 255.f;
+                if (soft_accept && next <= 1.e-4f) {
+                    soft_accept = false;
+                    done = true;
+                }
+                const float ha = fminf(.999f, fall), hnext = ht * (1.f - ha);
+                bool hard_accept = HardBlend && !hdone && ha >= 1.f / 255.f;
+                if (hard_accept && hnext <= 1.e-4f) {
+                    hard_accept = false;
+                    hdone = true;
+                }
+                if (!soft_accept && !hard_accept) continue;
+                // Both passes evaluate the same plane at this pixel. Weight
+                // the single evaluation with each pass's own transmittance.
+                float z = 0.f, inv_z = 0.f;
+                if constexpr (PlaneDepth)
+                    z = pixel_depth(item.depth, dx, dy, ray_z);
+                else if constexpr (Depth)
+                    z = item.depth.z;
+                if constexpr (Inv || HardInv)
+                    inv_z = PlaneDepth ? (z > 1.e-8f ? 1.f / z : 0.f) : item.inverse_depth;
+                if (hard_accept) {
+                    const float w = ht * ha;
+                    if constexpr (HardInv) {
+                        hsum[0] += w * inv_z;
+                        if (keep_delta) hdelta[0] += w * inv_z;
+                    }
+                    if constexpr (HardDepthOut) {
+                        hsum[HardInv] += w * z;
+                        if (keep_delta) hdelta[HardInv] += w * z;
+                    }
+                    ht = hnext;
+                    hlast = idx;
+                }
+                if (!soft_accept) continue;
+                const float w = t * alpha;
+                #pragma unroll (D>0 && D<=8 ? D : 1)
+                for (int c = 0; c < D; ++c) {
+                    float value;
+                    if constexpr (D == 3) {
+                        const float values[3] = {s.rgb.x, s.rgb.y, s.rgb.z};
+                        value = values[c];
+                    } else
+                        value = static_cast<const float *>(a.in[Color])[int64_t(s.id) * D + c];
+                    sum[c] += w * value;
+                    if constexpr (!Wide) if (keep_delta) delta[c] += w * value;
+                }
+                if constexpr (Inv) {
+                    sum[InvField] += w * inv_z;
+                    if constexpr (!Wide) if (keep_delta) delta[InvField] += w * inv_z;
+                }
+                if constexpr (Exp) {
+                    sum[ExpField] += w * z;
+                    if constexpr (!Wide) if (keep_delta) delta[ExpField] += w * z;
+                }
+                if constexpr (NrmOut) {
+                    const float3 normal = item.normal;
+                    const float values[3] = {normal.x, normal.y, normal.z};
+                    #pragma unroll
+                    for (int c = 0; c < 3; ++c) {
+                        sum[NormalField + c] += w * values[c];
+                        if constexpr (!Wide) if (keep_delta) delta[NormalField + c] += w * values[c];
                     }
                 }
-                if (alpha >= 1.f / 255.f) {
-                    const float next = t * (1.f - alpha);
-                    if (next <= 1.e-4f) {
-                        done = true;
-                    } else {
-                        const float w = t * alpha;
-                        float z = 0.f;
-                        if constexpr (PlaneDepth)
-                            z = pixel_depth(item.depth, dx, dy, ray_z);
-                        else if constexpr (Depth)
-                            z = item.depth.z;
-                        #pragma unroll (D>0 && D<=8 ? D : 1)
-                        for (int c = 0; c < D; ++c) {
-                            float value;
-                            if constexpr (D == 3) {
-                                const float values[3] = {s.rgb.x, s.rgb.y, s.rgb.z};
-                                value = values[c];
-                            } else
-                                value = static_cast<const float *>(a.in[Color])[int64_t(s.id) * D + c];
-                            sum[c] += w * value;
-                            if constexpr (!Wide) delta[c] += w * value;
-                        }
-                        if constexpr (Inv) {
-                            const float inv_z = PlaneDepth ? (z > 1.e-8f ? 1.f / z : 0.f) : item.inverse_depth;
-                            sum[InvField] += w * inv_z;
-                            if constexpr (!Wide) delta[InvField] += w * inv_z;
-                        }
-                        if constexpr (Exp) {
-                            sum[ExpField] += w * z;
-                            if constexpr (!Wide) delta[ExpField] += w * z;
-                        }
-                        if constexpr (NrmOut) {
-                            const float3 normal = item.normal;
-                            const float values[3] = {normal.x, normal.y, normal.z};
-                            #pragma unroll
-                            for (int c = 0; c < 3; ++c) {
-                                sum[NormalField + c] += w * values[c];
-                                if constexpr (!Wide) delta[NormalField + c] += w * values[c];
-                            }
-                        }
-                        if constexpr (Med) if (t > .5f) {
-                            median = z;
-                            med_id = idx;
-                        }
-                        t = next;
-                        last = idx;
-                        if constexpr (F & ReturnHit)
-                            static_cast<bool *>(a.cache[Hit])[s.id] = true;
-                    }
+                if constexpr (Med) if (t > .5f) {
+                    median = z;
+                    med_id = idx;
                 }
-            }
+                t = next;
+                last = idx;
+                if constexpr (F & ReturnHit)
+                    static_cast<bool *>(a.cache[Hit])[s.id] = true;
             }
             const int idx = base + chunk + 31;
             const bool boundary = chunk + 31 < length && (idx - begin + 1) % BucketSize == 0 && idx + 1 < end;
             if (!done && boundary) {
                 float *dst = checkpoint(data, slot_base + written++, local);
                 dst[0] = t;
-                if constexpr (!Wide) {
+                if constexpr (Prefix) {
+                    #pragma unroll
+                    for (int c = 0; c < Features; ++c) dst[Area * (c + 1)] = sum[c];
+                } else if constexpr (!Wide) if (keep_delta) {
                     #pragma unroll
                     for (int c = 0; c < Features; ++c) {
                         dst[Area * (c + 1)] = delta[c];
@@ -231,17 +241,19 @@ template<int Strips> __global__ void forward(BucketArgs data) {
             if constexpr (HardBlend) if (!done && !hdone && boundary) {
                 float *dst = checkpoint(data, slot_base + hwritten++, local);
                 dst[Area * HardState] = ht;
-                #pragma unroll
-                for (int c = 0; c < HardFields; ++c) {
-                    dst[Area * (HardState + 1 + c)] = hdelta[c];
-                    hdelta[c] = 0.f;
+                if (keep_delta) {
+                    #pragma unroll
+                    for (int c = 0; c < HardFields; ++c) {
+                        dst[Area * (HardState + 1 + c)] = hdelta[c];
+                        hdelta[c] = 0.f;
+                    }
                 }
             }
         }
     }
     if (inside) {
         if constexpr (HardBlend) {
-            for (int i = hwritten - 1; i >= 0; --i) {
+            for (int i = hwritten - 1; i >= int(SkipFirstDelta); --i) {
                 float *dst = checkpoint(data, slot_base + i, local);
                 #pragma unroll
                 for (int c = 0; c < HardFields; ++c) {
@@ -249,6 +261,12 @@ template<int Strips> __global__ void forward(BucketArgs data) {
                     dst[Area * (HardState + 1 + c)] = hdelta[c];
                     hdelta[c] += value;
                 }
+            }
+            if constexpr (SkipFirstDelta) if (hwritten > 0) {
+                float *dst = checkpoint(data, slot_base, local);
+                #pragma unroll
+                for (int c = 0; c < HardFields; ++c)
+                    dst[Area * (HardState + 1 + c)] = hdelta[c];
             }
             static_cast<int *>(a.cache[LastHard])[pixel] = hlast;
             static_cast<float *>(a.cache[HardTrans])[pixel] = ht;
@@ -258,13 +276,21 @@ template<int Strips> __global__ void forward(BucketArgs data) {
         }
         // Replace local weighted contributions with the weighted suffix. This
         // avoids subtracting normalized outputs or nearly equal cumulative colors.
-        if constexpr (!Wide) for (int i = written - 1; i >= 0; --i) {
-            float *dst = checkpoint(data, slot_base + i, local);
-            #pragma unroll
-            for (int c = 0; c < Features; ++c) {
-                const float value = dst[Area * (c + 1)];
-                dst[Area * (c + 1)] = delta[c];
-                delta[c] += value;
+        if constexpr (!Wide && !Prefix) {
+            for (int i = written - 1; i >= int(SkipFirstDelta); --i) {
+                float *dst = checkpoint(data, slot_base + i, local);
+                #pragma unroll
+                for (int c = 0; c < Features; ++c) {
+                    const float value = dst[Area * (c + 1)];
+                    dst[Area * (c + 1)] = delta[c];
+                    delta[c] += value;
+                }
+            }
+            if constexpr (SkipFirstDelta) if (written > 0) {
+                float *dst = checkpoint(data, slot_base, local);
+                #pragma unroll
+                for (int c = 0; c < Features; ++c)
+                    dst[Area * (c + 1)] = delta[c];
             }
         }
         #pragma unroll (D>0 && D<=8 ? D : 1)
@@ -461,7 +487,8 @@ __device__ __forceinline__ void flush_maps(Args &a, Replay &r, const typename Re
 
 template<bool Abs>
 __global__ void backward(BucketArgs data, int tasks, int tw, int th) {
-    using Replay = MapReplay<D, F, Abs, Moments, MaxT, Weight, Wide ? Warps * PixelsPerLane * 32 : PixelsPerLane, true, true>;
+    using Replay = MapReplay<D, AdjointFlags, Abs, Moments, MaxT, Weight,
+                             Wide ? Warps * PixelsPerLane * 32 : PixelsPerLane, true, true>;
     typename Replay::Pixels private_pixels;
     __shared__ typename Replay::Pixels shared_pixels;
     typename Replay::Pixels &pixels = Wide ? shared_pixels : private_pixels;
@@ -501,7 +528,19 @@ __global__ void backward(BucketArgs data, int tasks, int tw, int th) {
                 const float *src = checkpoint(data, tile_begin / BucketSize + group, local);
                 pixels.trans[k] = src[0];
                 float suffix = pixels.suffix[k];
-                if constexpr (Wide) suffix+=data.wide_suffix[size_t(tile_begin/BucketSize+group)*Area+local];
+                if constexpr (Prefix) {
+                    const int pixel = y * a.width + x, area = a.width * a.height;
+                    const float final_t = static_cast<const float *>(a.cache[Trans])[pixel];
+                    const auto *image = static_cast<const float *>(a.out[RGB]);
+                    const auto *background = static_cast<const float *>(a.in[Background]);
+                    #pragma unroll
+                    for (int c = 0; c < D; ++c) {
+                        const float remaining = (image[c * area + pixel] - src[Area * (1 + c)]) - final_t * background[c];
+                        suffix += pixels.colors[c][k] * remaining;
+                    }
+                    const float final_depth_sum = static_cast<const float *>(a.out[ExpZ])[pixel] * (1.f - final_t);
+                    suffix += pixels.expected[k] * (final_depth_sum - src[Area * (1 + ExpField)]);
+                } else if constexpr (Wide) suffix+=data.wide_suffix[size_t(tile_begin/BucketSize+group)*Area+local];
                 else {
                     #pragma unroll
                     for (int c = 0; c < D; ++c) suffix += pixels.colors[c][k] * src[Area * (1 + c)];

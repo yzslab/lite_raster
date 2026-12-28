@@ -21,14 +21,28 @@ template <typename T> using mat4 = glm::mat<4, 4, T>;
 template <typename T> using mat3x2 = glm::mat<3, 2, T>;
 
 template <typename T>
+#ifdef LITE_RASTER_RGB_SPECIALIZED_PROJECTION
+inline __device__ vec4<T> normalize_quat(const vec4<T> quat, T& inverse_norm) {
+    const T w = quat[0], x = quat[1], y = quat[2], z = quat[3];
+    inverse_norm = rsqrt(x * x + y * y + z * z + w * w);
+    return vec4<T>(w * inverse_norm, x * inverse_norm, y * inverse_norm, z * inverse_norm);
+}
+
+template <typename T>
+inline __device__ mat3<T> normalized_quat_to_rotmat(const vec4<T> quat) {
+#else
 inline __device__ mat3<T> quat_to_rotmat(const vec4<T> quat) {
+#endif
     T w = quat[0], x = quat[1], y = quat[2], z = quat[3];
+#ifdef LITE_RASTER_RGB_SPECIALIZED_PROJECTION
+#else
     // normalize
     T inv_norm = rsqrt(x * x + y * y + z * z + w * w);
     x *= inv_norm;
     y *= inv_norm;
     z *= inv_norm;
     w *= inv_norm;
+#endif
     T x2 = x * x, y2 = y * y, z2 = z * z;
     T xy = x * y, xz = x * z, yz = y * z;
     T wx = w * x, wy = w * y, wz = w * z;
@@ -46,15 +60,30 @@ inline __device__ mat3<T> quat_to_rotmat(const vec4<T> quat) {
 }
 
 template <typename T>
+#ifdef LITE_RASTER_RGB_SPECIALIZED_PROJECTION
+inline __device__ mat3<T> quat_to_rotmat(const vec4<T> quat) {
+    T inverse_norm;
+    return normalized_quat_to_rotmat(normalize_quat(quat, inverse_norm));
+}
+
+template <typename T>
+#endif
 inline __device__ void
+#ifdef LITE_RASTER_RGB_SPECIALIZED_PROJECTION
+normalized_quat_to_rotmat_vjp(const vec4<T> quat, T inverse_norm, const mat3<T> v_R, vec4<T> &v_quat) {
+#else
 quat_to_rotmat_vjp(const vec4<T> quat, const mat3<T> v_R, vec4<T> &v_quat) {
+#endif
     T w = quat[0], x = quat[1], y = quat[2], z = quat[3];
+#ifdef LITE_RASTER_RGB_SPECIALIZED_PROJECTION
+#else
     // normalize
     T inv_norm = rsqrt(x * x + y * y + z * z + w * w);
     x *= inv_norm;
     y *= inv_norm;
     z *= inv_norm;
     w *= inv_norm;
+#endif
     vec4<T> v_quat_n = vec4<T>(
         2.f * (x * (v_R[1][2] - v_R[2][1]) + y * (v_R[2][0] - v_R[0][2]) +
                z * (v_R[0][1] - v_R[1][0])),
@@ -67,8 +96,20 @@ quat_to_rotmat_vjp(const vec4<T> quat, const mat3<T> v_R, vec4<T> &v_quat) {
                2.f * z * (v_R[0][0] + v_R[1][1]) + w * (v_R[0][1] - v_R[1][0]))
     );
 
+#ifdef LITE_RASTER_RGB_SPECIALIZED_PROJECTION
+    v_quat += (v_quat_n - glm::dot(v_quat_n, quat) * quat) * inverse_norm;
+}
+
+template <typename T>
+inline __device__ void
+quat_to_rotmat_vjp(const vec4<T> quat, const mat3<T> v_R, vec4<T> &v_quat) {
+    T inverse_norm;
+    const vec4<T> normalized = normalize_quat(quat, inverse_norm);
+    normalized_quat_to_rotmat_vjp(normalized, inverse_norm, v_R, v_quat);
+#else
     vec4<T> quat_n = vec4<T>(w, x, y, z);
     v_quat += (v_quat_n - glm::dot(v_quat_n, quat_n) * quat_n) * inv_norm;
+#endif
 }
 
 template <typename T>

@@ -18,9 +18,9 @@ def _extension(cc, opacity_aware_radius=False):
 
 def sort_option(implementation):
     try:
-        return ("pairs", "packed", "two_stage", "auto").index(implementation)
+        return ("pairs", "packed", "two_stage", "auto", "onesweep").index(implementation)
     except ValueError:
-        raise ValueError("isect_sort must be 'pairs', 'packed', 'two_stage' or 'auto'") from None
+        raise ValueError("isect_sort must be 'pairs', 'packed', 'two_stage', 'auto' or 'onesweep'") from None
 
 
 def project_encode(inputs, outputs, spec, kind, tile, alpha, adam_opacity=None, *, sort=(None, None),
@@ -32,9 +32,7 @@ def project_encode(inputs, outputs, spec, kind, tile, alpha, adam_opacity=None, 
         if alpha is None:
             raise ValueError("Precise chained tile encoding requires activated isect_opacities")
         alpha = _opacity(alpha, inputs[0], len(inputs[0]), len(inputs[3]))
-    if omit_keys and (isect_sort != "auto" or raw is None):
-        raise ValueError("Omitting unused keys requires fused raw projection and automatic sorting")
     module = _extension(gpu_cc(inputs[0].device), opacity_aware_radius)
     launch = module.precise if kind == "precise" else module.bbox
-    return launch(inputs, outputs, alpha, adam_opacity, *sort, *spec, tile_shape(tile), 4 if omit_keys else sort_option(isect_sort),
-                  raw, ids, lengths, recompute, fuse_count)
+    return launch(inputs, outputs, alpha, adam_opacity, *sort, *spec, tile_shape(tile), sort_option(isect_sort),
+                  raw, ids, lengths, recompute, fuse_count, omit_keys)

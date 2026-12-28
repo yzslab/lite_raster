@@ -76,6 +76,8 @@ def library(source, cc, channels=0, flags=0, variant=(), *, tile=DEFAULT_TILE, f
         lib.sort_pairs.argtypes = [P, ct.POINTER(ct.c_size_t), P, P, P, P, ct.c_int, ct.c_int,
                                    ct.POINTER(ct.c_int), P]
         lib.encode_offsets.argtypes = [P, ct.c_int, P, ct.c_int, P]
+    elif source == "handhold_geometry_loss":
+        lib.handhold_pixel_loss.argtypes = [P] * 8 + [ct.c_int] + [ct.c_float] * 3 + [ct.c_bool, ct.c_bool, P]
     elif source == "joint_loss":
         lib.joint_loss.argtypes = [ct.POINTER(P), ct.c_int, ct.c_int, ct.c_int, ct.c_float, ct.c_float, ct.c_bool, P]
     elif source == "rgb_removal":
@@ -85,6 +87,12 @@ def library(source, cc, channels=0, flags=0, variant=(), *, tile=DEFAULT_TILE, f
                                   ct.c_float, ct.c_float, ct.c_bool, P]
     elif source == "depth_normal":
         lib.launch_depth_normal.argtypes = [P, P, P, ct.c_int, ct.c_int, P, ct.c_int, P]
+    elif source == "planar_adam_ops":
+        lib.planar_adam_update.argtypes = [P] * 6 + [ct.c_int] * 3 + [ct.c_float] * 5 + [ct.c_uint32, ct.c_bool, P]
+        lib.planar_adam_update_aligned.argtypes = [P] * 5 + [ct.c_int] * 4 + [ct.c_float] * 5 + [ct.c_uint32, ct.c_bool, P]
+        lib.planar_adam_unpack.argtypes = [P] * 4 + [ct.c_int] * 2 + [P]
+        lib.planar_adam_pack.argtypes = [P] * 4 + [ct.c_int] * 2 + [ct.c_uint32, P]
+        lib.planar_adam_remap.argtypes = [P, P, ct.c_int, P, P, ct.c_int, ct.c_int, P, ct.c_uint32, P]
     elif source == "cluster_adam":
         lib.cluster_adam.argtypes = [P] * 5 + [ct.c_int64, ct.c_int64, ct.c_int, ct.c_bool] + [ct.c_float] * 4 + [P]
         lib.cluster_adam_ex.argtypes = [ct.POINTER(AdamGroup), P, P, ct.c_int64, ct.c_int64, ct.c_int, ct.c_bool, ct.c_int, P]
