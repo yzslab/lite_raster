@@ -19,12 +19,12 @@ void check(int status) {
 
 enum Workspace {
     Ranges, Plan, TileBuckets, BucketTile, BucketOrder, Image, Contributors, FullLast,
-    MaxLast, Checkpoints, Transmittance, WorkspaceSize,
+    MaxLast, Checkpoints, Transmittance, Splats, WorkspaceSize,
 };
 
 template<class Args>
 void bind_inputs(Args& a, const Tensor& xy, const Tensor& conics, const Tensor& opacity,
-                 const Tensor& colors, const std::optional<Tensor>& bg, const Tensor& ids, int width, int height) {
+                 const std::optional<Tensor>& colors, const std::optional<Tensor>& bg, const Tensor& ids, int width, int height) {
     a.cameras = xy.size(0);
     a.n_per_cam = xy.size(1);
     a.W = width;
@@ -34,16 +34,17 @@ void bind_inputs(Args& a, const Tensor& xy, const Tensor& conics, const Tensor& 
     a.pixel_offset = .5f;
     a.xy = reinterpret_cast<const float2*>(xy.data_ptr<float>());
     a.conics = conics.data_ptr<float>();
-    a.colors = colors.data_ptr<float>();
+    a.colors = colors ? colors->data_ptr<float>() : nullptr;
     a.opacities = opacity.data_ptr<float>();
     a.bg_color = bg ? bg->data_ptr<float>() : nullptr;
     a.pair_ids = ids.data_ptr<int>();
 }
 
 std::tuple<Tensor, Tensor, Tensor, std::vector<Tensor>> render(
-    const Tensor& xy, const Tensor& conics, const Tensor& opacity, const Tensor& colors,
+    const Tensor& xy, const Tensor& conics, const Tensor& opacity, const std::optional<Tensor>& colors,
     const std::optional<Tensor>& bg, const Tensor& offsets, const Tensor& ids,
-    int width, int height, int source_tile_height, bool return_hit) {
+    int width, int height, int source_tile_height, bool return_hit, bool rgb_only,
+    const std::optional<Tensor>& splats) {
     c10::cuda::CUDAGuard guard(xy.device());
     auto stream = c10::cuda::getCurrentCUDAStream();
     Px2ForwardArgs a{};
@@ -62,6 +63,16 @@ std::tuple<Tensor, Tensor, Tensor, std::vector<Tensor>> render(
                 "PX2 image exceeds its CUDA indexing limits");
     auto i32 = xy.options().dtype(at::kInt);
     std::vector<Tensor> saved(WorkspaceSize);
+    saved[Splats]=at::empty({0},i32);
+    if (splats) {
+        TORCH_CHECK(splats->sizes()==at::IntArrayRef({a.cameras,a.n_per_cam,int64_t(sizeof(Px2Splat))}) &&
+                    splats->scalar_type()==at::kByte && splats->is_contiguous() && splats->device()==xy.device() &&
+                    reinterpret_cast<uintptr_t>(splats->data_ptr())%alignof(Px2Splat)==0,
+                    "Invalid packed PX2 splats");
+        saved[Splats]=*splats;
+        a.splats=reinterpret_cast<const Px2Splat*>(splats->data_ptr());
+    }
+    TORCH_CHECK(colors || splats, "PX2 requires either RGB colors or packed splats");
     saved[Ranges] = at::empty({tiles, 2}, i32);
     saved[Plan] = at::empty({sizeof(BucketPlan) / sizeof(uint32_t)}, i32);
     saved[TileBuckets] = at::empty({tiles + 1}, i32);
@@ -72,8 +83,12 @@ std::tuple<Tensor, Tensor, Tensor, std::vector<Tensor>> render(
     saved[FullLast] = at::empty_like(saved[Contributors]);
     saved[MaxLast] = at::empty({tiles}, i32);
     saved[Checkpoints] = at::empty({buckets, kTilePixels, 2}, i32);
-    saved[Transmittance] = at::empty({a.cameras, 1, height, width}, xy.options());
-    Tensor alpha = at::empty_like(saved[Transmittance]);
+    Tensor alpha;
+    saved[Transmittance]=at::empty({0},xy.options());
+    if (!rgb_only) {
+        saved[Transmittance] = at::empty({a.cameras, 1, height, width}, xy.options());
+        alpha = at::empty_like(saved[Transmittance]);
+    }
     Tensor hit = return_hit ? at::zeros({a.cameras, a.n_per_cam}, i32) : Tensor();
     auto scratch = at::empty({int64_t(parallel_plan_blocks(int(tiles))) + 1}, xy.options().dtype(at::kLong));
 
@@ -85,8 +100,8 @@ std::tuple<Tensor, Tensor, Tensor, std::vector<Tensor>> render(
     a.bucket_order = reinterpret_cast<uint32_t*>(saved[BucketOrder].data_ptr<int>());
     a.max_buckets = int(buckets);
     a.rgb_image = saved[Image].data_ptr<float>();
-    a.alpha_image = alpha.data_ptr<float>();
-    a.transmittance = saved[Transmittance].data_ptr<float>();
+    a.alpha_image = !rgb_only ? alpha.data_ptr<float>() : nullptr;
+    a.transmittance = !rgb_only ? saved[Transmittance].data_ptr<float>() : nullptr;
     a.n_contrib = reinterpret_cast<uint32_t*>(saved[Contributors].data_ptr<int>());
     a.last_full = reinterpret_cast<uint32_t*>(saved[FullLast].data_ptr<int>());
     a.max_contrib = reinterpret_cast<uint32_t*>(saved[MaxLast].data_ptr<int>());
@@ -101,16 +116,18 @@ std::tuple<Tensor, Tensor, Tensor, std::vector<Tensor>> render(
     return {saved[Image], alpha, return_hit ? hit.ne(0) : Tensor(), std::move(saved)};
 }
 
-std::vector<Tensor> adjoint(const Tensor& xy, const Tensor& conics, const Tensor& opacity, const Tensor& colors,
+std::vector<Tensor> adjoint(const Tensor& xy, const Tensor& conics, const Tensor& opacity, const std::optional<Tensor>& colors,
                             const std::optional<Tensor>& bg, const Tensor& ids, const std::vector<Tensor>& saved,
                             const std::optional<Tensor>& rgb, const std::optional<Tensor>& alpha, bool absgrad,
-                            bool moments, bool background_gradient) {
+                            bool moments, bool background_gradient, double frequency_threshold = -1.,
+                            const std::optional<Tensor>& rgb_packed = {}, const std::optional<Tensor>& rgb_inverse = {}) {
     c10::cuda::CUDAGuard guard(xy.device());
     auto stream = c10::cuda::getCurrentCUDAStream();
-    const auto& transmittance = saved.at(Transmittance);
-    const int width = transmittance.size(3), height = transmittance.size(2);
+    const auto& image = saved.at(Image);
+    const int width = image.size(3), height = image.size(2);
     Px2BackwardArgs a{};
     bind_inputs(a, xy, conics, opacity, colors, bg, ids, width, height);
+    if (saved[Splats].numel()) a.splats=reinterpret_cast<const Px2Splat*>(saved[Splats].data_ptr());
     a.tile_ranges = reinterpret_cast<const uint2*>(saved[Ranges].data_ptr<int>());
     a.plan = reinterpret_cast<const BucketPlan*>(saved[Plan].data_ptr<int>());
     a.tile_bucket_off = reinterpret_cast<const uint32_t*>(saved[TileBuckets].data_ptr<int>());
@@ -122,9 +139,24 @@ std::vector<Tensor> adjoint(const Tensor& xy, const Tensor& conics, const Tensor
     a.max_contrib = reinterpret_cast<const uint32_t*>(saved[MaxLast].data_ptr<int>());
     a.checkpoints = reinterpret_cast<const uint2*>(saved[Checkpoints].data_ptr<int>());
 
-    Tensor dxy = at::zeros_like(xy), dc = at::zeros_like(conics), dop = at::zeros_like(opacity),
-           dcolor = at::zeros_like(colors), dbg, absolute, position_moments;
-    if (background_gradient) dbg = rgb ? (*rgb * transmittance).sum({2, 3}) : at::zeros_like(*bg);
+    TORCH_CHECK(!rgb_packed || (!rgb && !alpha && !background_gradient && rgb_inverse &&
+                rgb_inverse->device()==xy.device() && rgb_inverse->scalar_type()==at::kFloat &&
+                rgb_inverse->numel()==1 && rgb_packed->device()==xy.device() && rgb_packed->is_contiguous() &&
+                rgb_packed->scalar_type()==at::kHalf &&
+                rgb_packed->sizes()==at::IntArrayRef({a.cameras,3,px2_rows(height),width,2})),
+                "Unexpected packed PX2 RGB adjoint");
+    const int64_t rows=int64_t(a.cameras)*a.n_per_cam;
+    auto storage=at::zeros({9*rows},xy.options());
+    Tensor dxy=storage.narrow(0,0,2*rows).view(xy.sizes());
+    Tensor dc=storage.narrow(0,2*rows,3*rows).view(conics.sizes());
+    Tensor dop=storage.narrow(0,5*rows,rows).view(opacity.sizes());
+    Tensor dcolor=storage.narrow(0,6*rows,3*rows).view({a.cameras,a.n_per_cam,3});
+    Tensor dbg, absolute, position_moments;
+    if (background_gradient) {
+        const auto& transmittance = saved.at(Transmittance);
+        TORCH_CHECK(transmittance.numel(),"PX2 background gradient requires forward transmittance");
+        dbg = rgb ? (*rgb * transmittance).sum({2, 3}) : at::zeros_like(*bg);
+    }
     if (absgrad) absolute = at::zeros_like(xy);
     if (moments) position_moments = at::zeros({xy.size(0), xy.size(1), 6}, xy.options());
     a.d_xy = dxy.data_ptr<float>();
@@ -134,7 +166,26 @@ std::vector<Tensor> adjoint(const Tensor& xy, const Tensor& conics, const Tensor
     a.d_absgrad = absolute.defined() ? absolute.data_ptr<float>() : nullptr;
     a.d_moments = position_moments.defined() ? position_moments.data_ptr<float>() : nullptr;
 
-    if (rgb || alpha) {
+    Tensor frequency_hit, frequency_gradient, frequency_inverse_scale;
+    const bool frequency = frequency_threshold >= 0.;
+    if (frequency) {
+        TORCH_CHECK(absgrad && !moments && (rgb || rgb_packed),
+                    "PX2 frequency observations require RGB and absolute gradients");
+        frequency_hit = at::zeros_like(opacity);
+        a.freq_max_t = frequency_hit.data_ptr<float>();
+        a.max_t_threshold = static_cast<float>(frequency_threshold);
+    }
+    if (rgb_packed) {
+        auto work = at::empty({1}, xy.options().dtype(at::kInt));
+        a.dL_dpx2 = reinterpret_cast<const __half2*>(rgb_packed->data_ptr<at::Half>());
+        a.work_counter = reinterpret_cast<uint32_t*>(work.data_ptr<int>());
+        a.device_inv_grad_scale = rgb_inverse->data_ptr<float>();
+        check(px2_backward(&a, absgrad, moments, frequency, bg.has_value(), 0, stream));
+        if (frequency) {
+            frequency_gradient = *rgb_packed;
+            frequency_inverse_scale = *rgb_inverse;
+        }
+    } else if (rgb || alpha) {
         const auto option = xy.options();
         auto maximum = rgb ? rgb->abs().max() : alpha->abs().max();
         if (rgb && alpha) maximum = at::maximum(maximum, alpha->abs().max());
@@ -152,14 +203,32 @@ std::vector<Tensor> adjoint(const Tensor& xy, const Tensor& conics, const Tensor
         check(pack_adjoint(rgb ? rgb->data_ptr<float>() : nullptr, alpha ? alpha->data_ptr<float>() : nullptr,
                            maximum.data_ptr<float>(), packed_ptr, alpha_ptr, inverse_scale.data_ptr<float>(),
                            a.cameras, width, height, stream));
-        check(px2_backward(&a, absgrad, moments, false, bg.has_value(), 0, stream));
+        check(px2_backward(&a, absgrad, moments, frequency, bg.has_value(), 0, stream));
+        if (frequency) {
+            frequency_gradient = std::move(packed);
+            frequency_inverse_scale = std::move(inverse_scale);
+        }
     }
-    return {dxy, dc, dop, dcolor, dbg, absolute, position_moments};
+    std::vector<Tensor> result{dxy, dc, dop, dcolor, dbg, absolute, position_moments};
+    if (frequency) {
+        result.insert(result.end(), {frequency_hit, frequency_gradient, frequency_inverse_scale});
+    }
+    return result;
 }
 
 }  // namespace
 
 PYBIND11_MODULE(_lite_raster_px2_raster_host, m) {
-    m.def("render", &render, pybind11::call_guard<pybind11::gil_scoped_release>());
-    m.def("adjoint", &adjoint, pybind11::call_guard<pybind11::gil_scoped_release>());
+    m.def("render", &render, pybind11::arg("xy"), pybind11::arg("conics"), pybind11::arg("opacity"),
+          pybind11::arg("colors"), pybind11::arg("bg"), pybind11::arg("offsets"), pybind11::arg("ids"),
+          pybind11::arg("width"), pybind11::arg("height"), pybind11::arg("source_tile_height"),
+          pybind11::arg("return_hit"), pybind11::arg("rgb_only") = false, pybind11::arg("splats") = pybind11::none(),
+          pybind11::call_guard<pybind11::gil_scoped_release>());
+    m.def("adjoint", &adjoint, pybind11::arg("xy"), pybind11::arg("conics"),
+          pybind11::arg("opacity"), pybind11::arg("colors"), pybind11::arg("bg"),
+          pybind11::arg("ids"), pybind11::arg("saved"), pybind11::arg("rgb"),
+          pybind11::arg("alpha"), pybind11::arg("absgrad"), pybind11::arg("moments"),
+          pybind11::arg("background_gradient"), pybind11::arg("frequency_threshold") = -1.,
+          pybind11::arg("rgb_packed") = pybind11::none(), pybind11::arg("rgb_inverse") = pybind11::none(),
+          pybind11::call_guard<pybind11::gil_scoped_release>());
 }

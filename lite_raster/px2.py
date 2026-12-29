@@ -43,16 +43,23 @@ def _batch_view(tensor, unbatched):
 class _Raster(torch.autograd.Function):
     @staticmethod
     def forward(ctx, xy, conics, opacity, colors, bg, offsets, ids, width, height, tile_height, return_hit):
+        return _Raster.render(ctx, xy, conics, opacity, colors, bg, offsets, ids, width, height, tile_height, return_hit)
+
+    @staticmethod
+    def render(ctx, xy, conics, opacity, colors, bg, offsets, ids, width, height, tile_height, return_hit,
+               *, rgb_only=False, splats=None):
         ctx.unbatched = xy.ndim == 2
         dense = tuple(_batch_view(t, ctx.unbatched) for t in (xy, conics, opacity, colors, bg))
         module = _extension(gpu_cc(xy.device))
         image, alpha, hit, saved = module.render(*dense, _batch_view(offsets, ctx.unbatched), ids, width, height,
-                                                 tile_height, return_hit)
+                                                 tile_height, return_hit, rgb_only, _batch_view(splats, ctx.unbatched))
         ctx.module = module
         ctx.save_for_backward(xy, *dense, ids, *saved)
         ctx.set_materialize_grads(False)
         if ctx.unbatched:
-            image, alpha = image.squeeze(0), alpha.squeeze(0)
+            image = image.squeeze(0)
+            if alpha is not None:
+                alpha = alpha.squeeze(0)
             if hit is not None:
                 hit = hit.squeeze(0)
         if hit is not None:
@@ -61,14 +68,26 @@ class _Raster(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, rgb, alpha, hit):
+        return _Raster.adjoint(ctx, rgb, alpha)
+
+    @staticmethod
+    def adjoint(ctx, rgb, alpha, packed=None):
         xy, points, conics, opacity, colors, bg, ids, *saved = ctx.saved_tensors
         if (getattr(xy, "compute_max_transmittance", False) or getattr(xy, "compute_blend_weight", False)
                 or getattr(xy, "auxiliary_absgrad_candidates", None) is not None):
             raise ValueError("Request Bucket before rendering for blend statistics or candidate-only gradients")
+        frequency_threshold = getattr(xy, "lite_frequency_threshold", None)
+        options = {} if frequency_threshold is None else {"frequency_threshold": frequency_threshold}
+        if packed is not None:
+            options.update(rgb_packed=packed[0], rgb_inverse=packed[1])
         grads = ctx.module.adjoint(points, conics, opacity, colors, bg, ids, saved,
                                    _batch_view(rgb, ctx.unbatched), _batch_view(alpha, ctx.unbatched),
                                    bool(getattr(xy, "lite_absgrad", False)),
-                                   bool(getattr(xy, "compute_position_moments", False)), ctx.needs_input_grad[4])
+                                   bool(getattr(xy, "compute_position_moments", False)), ctx.needs_input_grad[4],
+                                   **options)
+        if frequency_threshold is not None:
+            xy.lite_frequency_inputs = tuple(grads[7:])
+            grads = grads[:7]
         if ctx.unbatched:
             grads = [grad.squeeze(0) if grad is not None else None for grad in grads]
         *adjoints, absolute, moments = grads

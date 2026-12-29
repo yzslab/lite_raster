@@ -9,6 +9,7 @@
 #include <vector>
 #include <array>
 #include <memory>
+#include <optional>
 #include <tuple>
 #include "bucket_api.cuh"
 #include "projection_api.h"
@@ -160,9 +161,13 @@ lite_raster::AdamGroup adam_group(const AdamBinding& binding,c10::Device device,
     return {fptr(param),fptr(first),fptr(second),lr,beta1,beta2,eps,format,bf16,seed};
 }
 
+using DensityTensors = std::array<std::optional<Tensor>,8>;
+using DensityRates = std::array<float,7>;
+
 void adam(const Tensors &saved,const Tensors &color,const Tensors &grads,
           const std::array<AdamBinding,6>& bindings,
-          int degree,int width,int height,float eps,float radius_clip) {
+          int degree,int width,int height,float eps,float radius_clip,
+          const DensityTensors *density=nullptr,const DensityRates *rates=nullptr) {
     const Tensor &ids=color[0],&dirs=color[1];
     const int n=ids.numel(), cameras=saved[2].size(0);
     if (!n) return;
@@ -192,7 +197,47 @@ void adam(const Tensors &saved,const Tensors &color,const Tensors &grads,
     for (int k=0;k<4;++k) step.raw[k]=saved[7+k].data_ptr<float>();
     step.d_opacity=fptr(grads[2]);
     step.geometry_grad=true; step.recompute=true; step.selective=true;
-    auto geometry=[&] { check(projection_adam(&args,0,stream,true,&step)); };
+    lite_raster::DensityProjectionStep density_step{};
+    Tensor view_totals;
+    if (density) {
+        static_cast<lite_raster::ProjectionStep&>(density_step)=step;
+        const int64_t rows=std::get<0>(bindings[0]).size(0);
+        const int64_t compact=int64_t(n)*cameras;
+        auto data=[&](int i,at::ScalarType dtype,int64_t count) -> void* {
+            const auto &input=(*density)[i];
+            if (!input) return nullptr;
+            TORCH_CHECK(input->device()==device && input->is_contiguous() &&
+                        input->scalar_type()==dtype && input->numel()==count,
+                        "Unexpected direct PX2 density buffer ",i);
+            return ptr(*input);
+        };
+        density_step.visible_counts=static_cast<int *>(data(0,at::kInt,compact));
+        density_step.absolute=static_cast<float2 *>(data(1,at::kFloat,2*compact));
+        density_step.gradient_sum=static_cast<float *>(data(2,at::kFloat,rows));
+        density_step.absolute_sum=static_cast<float *>(data(3,at::kFloat,rows));
+        density_step.observations=static_cast<float *>(data(4,at::kFloat,rows));
+        density_step.seen=static_cast<bool *>(data(5,at::kBool,rows));
+        density_step.ema_scales=static_cast<float *>(data(6,at::kFloat,3*rows));
+        density_step.ema_opacity=static_cast<float *>(data(7,at::kFloat,rows));
+        const auto &[scale,entropy,lr_scale,lr_opacity,inv_root,density_eps,weight]=*rates;
+        TORCH_CHECK(!density_step.gradient_sum || (density_step.absolute_sum && density_step.observations &&
+                    density_step.seen && density_step.absolute && density_step.visible_counts),
+                    "Missing direct PX2 gradient statistics buffers");
+        TORCH_CHECK((scale==0.f && entropy==0.f) || density_step.visible_counts,
+                    "Missing direct PX2 visibility counts for the density penalty");
+        TORCH_CHECK(!density_step.ema_scales || density_step.ema_opacity, "Missing opacity EMA buffer");
+        if (entropy!=0.f) {
+            view_totals=at::sum((*density)[0]->view({cameras,n}).gt(0),at::IntArrayRef{1},false,at::kInt);
+            density_step.view_totals=iptr(view_totals);
+        }
+        density_step.scale_regularization=scale; density_step.opacity_entropy=entropy;
+        density_step.raw_lr_scale=lr_scale; density_step.raw_lr_opacity=lr_opacity;
+        density_step.inverse_bias_root=inv_root; density_step.epsilon=density_eps; density_step.ema_weight=weight;
+    }
+    auto geometry=[&] {
+        check(density ? projection_adam_density(&args,&density_step,stream)
+                      : projection_adam(&args,0,stream,true,&step));
+    };
     if (direction_grad) {
         sh();
         geometry();
@@ -208,5 +253,15 @@ PYBIND11_MODULE(_lite_raster_rgb_training, m) {
     m.def("backward",&backward);
     m.def("forward_cached",&forward_cached);
     m.def("backward_cached",&backward_cached);
-    m.def("adam",&adam);
+    m.def("adam",[](const Tensors &saved,const Tensors &color,const Tensors &grads,
+                    const std::array<AdamBinding,6>& bindings,
+                    int degree,int width,int height,float eps,float radius_clip) {
+        adam(saved,color,grads,bindings,degree,width,height,eps,radius_clip);
+    });
+    m.def("adam_density",[](const Tensors &saved,const Tensors &color,const Tensors &grads,
+                            const std::array<AdamBinding,6>& bindings,
+                            int degree,int width,int height,float eps,float radius_clip,
+                            const DensityTensors &density,const DensityRates &rates) {
+        adam(saved,color,grads,bindings,degree,width,height,eps,radius_clip,&density,&rates);
+    });
 }

@@ -480,6 +480,7 @@ __device__ __forceinline__ Splat2Eval eval_splat2_direct(
     return ev;
 }
 
+template<bool TrackHit>
 __device__ __forceinline__ void blend_splat2(PixelAccum& px, const Splat2Eval& ev,
                                              uint32_t member, __half h_min_p
 #ifdef LITE_RASTER_PX2_AUTOGRAD
@@ -496,7 +497,7 @@ __device__ __forceinline__ void blend_splat2(PixelAccum& px, const Splat2Eval& e
             return;
         }
         blend_one(px, alpha, ev.rgb.rg[0], ev.rgb.bn[0], member + 1u);
-        accepted |= 1u << ((member + 0u) & 15u);
+        if constexpr (TrackHit) accepted |= 1u << ((member + 0u) & 15u);
 #else
         blend_one(px, __low2half(ev.alpha), ev.rgb.rg[0], ev.rgb.bn[0], member + 1u);
 #endif
@@ -511,7 +512,7 @@ __device__ __forceinline__ void blend_splat2(PixelAccum& px, const Splat2Eval& e
             return;
         }
         blend_one(px, alpha, ev.rgb.rg[1], ev.rgb.bn[1], member + 2u);
-        accepted |= 1u << ((member + 1u) & 15u);
+        if constexpr (TrackHit) accepted |= 1u << ((member + 1u) & 15u);
 #else
         blend_one(px, __high2half(ev.alpha), ev.rgb.rg[1], ev.rgb.bn[1], member + 2u);
 #endif
@@ -519,6 +520,7 @@ __device__ __forceinline__ void blend_splat2(PixelAccum& px, const Splat2Eval& e
 }
 
 // Software-pipelined 16-splat chunk: overlaps LDS.128 + h2_exp2 of j+2 with blend of j!
+template<bool TrackHit>
 __device__ __forceinline__ bool blend_chunk_16(
     PixelAccum& px, const Splat2RowCoeff* row_ptr, const __half2* slope_ptr, const Splat2RGB* rgb_ptr,
     int j_begin, int j_end, __half2 lx_h2, uint32_t member_base, __half h_min_p, __half h_stop_T
@@ -542,10 +544,10 @@ __device__ __forceinline__ bool blend_chunk_16(
                 }
 #ifdef LITE_RASTER_PX2_AUTOGRAD
                 bool stopped = false;
-                blend_splat2(px, cur, member_base + uint32_t(p + q), h_min_p, h_stop_T, accepted, stopped);
+                blend_splat2<TrackHit>(px, cur, member_base + uint32_t(p + q), h_min_p, h_stop_T, accepted, stopped);
                 if (stopped) return true;
 #else
-                blend_splat2(px, cur, member_base + uint32_t(p + q), h_min_p);
+                blend_splat2<TrackHit>(px, cur, member_base + uint32_t(p + q), h_min_p);
 #endif
             }
         }
@@ -556,16 +558,16 @@ __device__ __forceinline__ bool blend_chunk_16(
         const Splat2Eval cur = eval_splat2_direct(row_ptr, slope_ptr, rgb_ptr, j, lx_h2);
 #ifdef LITE_RASTER_PX2_AUTOGRAD
         bool stopped = false;
-        blend_splat2(px, cur, member_base + uint32_t(j - j_begin), h_min_p, h_stop_T, accepted, stopped);
+        blend_splat2<TrackHit>(px, cur, member_base + uint32_t(j - j_begin), h_min_p, h_stop_T, accepted, stopped);
         if (stopped) return true;
 #else
-        blend_splat2(px, cur, member_base + uint32_t(j - j_begin), h_min_p);
+        blend_splat2<TrackHit>(px, cur, member_base + uint32_t(j - j_begin), h_min_p);
 #endif
     }
     return __hle(__high2half(px.bt_h), h_stop_T);
 }
 
-template <bool HasBg, bool Compact = false>
+template <bool HasBg, bool Compact = false, bool TrackHit = true>
 __device__ __forceinline__ void render_px2_tile(const Px2ForwardArgs& a, const BucketPlan& plan,
                                               bool enable_splits, uint32_t bid) {
     const int num_tiles = a.cameras * a.tw * a.th;
@@ -656,7 +658,7 @@ __device__ __forceinline__ void render_px2_tile(const Px2ForwardArgs& a, const B
         if (off > 0 && __syncthreads_count(done) == kTilePixels) break;
         const int round_n = min(kTilePixels, count - off);
 #ifdef LITE_RASTER_PX2_AUTOGRAD
-        if (a.hit && tid < kTilePixels / kBlendChunk) hit_groups[tid] = 0;
+        if (TrackHit && a.hit && tid < kTilePixels / kBlendChunk) hit_groups[tid] = 0;
 #endif
         const int pair_limit = stage_round_cholesky<Compact>(sm, a, abs_begin + uint32_t(off), round_n, tile_x0, tile_y0, tid);
 
@@ -686,14 +688,14 @@ __device__ __forceinline__ void render_px2_tile(const Px2ForwardArgs& a, const B
 #ifdef LITE_RASTER_PX2_AUTOGRAD
                 uint32_t accepted = 0;
 #endif
-                done = blend_chunk_16(px, row_ptr, sm.slope, sm.rgb, j_begin, min(j_begin + kBlendChunk, pair_limit),
+                done = blend_chunk_16<TrackHit>(px, row_ptr, sm.slope, sm.rgb, j_begin, min(j_begin + kBlendChunk, pair_limit),
                                       lx_h2, span_begin + depth_rel, h_min_p, h_stop_T
 #ifdef LITE_RASTER_PX2_AUTOGRAD
                                       , accepted
 #endif
                                       );
 #ifdef LITE_RASTER_PX2_AUTOGRAD
-                if (a.hit && accepted) {
+                if (TrackHit && a.hit && accepted) {
 #if __CUDA_ARCH__ >= 800
                     const unsigned peers = __match_any_sync(__activemask(), j_begin);
                     const unsigned combined = __reduce_or_sync(peers, accepted);
@@ -707,7 +709,7 @@ __device__ __forceinline__ void render_px2_tile(const Px2ForwardArgs& a, const B
         }
         __syncthreads();
 #ifdef LITE_RASTER_PX2_AUTOGRAD
-        if (a.hit && tid < round_n && (hit_groups[tid / kBlendChunk] & (1u << (tid % kBlendChunk))))
+        if (TrackHit && a.hit && tid < round_n && (hit_groups[tid / kBlendChunk] & (1u << (tid % kBlendChunk))))
             atomicExch(a.hit + a.pair_ids[abs_begin + uint32_t(off + tid)], 1);
 #endif
     }
@@ -820,8 +822,8 @@ __device__ __forceinline__ void render_px2_tile(const Px2ForwardArgs& a, const B
         rgb[0] = __half2float(__float2half_rn(out_r));
         rgb[area] = __half2float(__float2half_rn(out_g));
         rgb[2 * area] = __half2float(__float2half_rn(out_b));
-        a.transmittance[uint32_t(cam) * area + pixel] = T_norm;
-        a.alpha_image[uint32_t(cam) * area + pixel] = 1.f - T_norm;
+        if (a.transmittance) a.transmittance[uint32_t(cam) * area + pixel] = T_norm;
+        if (a.alpha_image) a.alpha_image[uint32_t(cam) * area + pixel] = 1.f - T_norm;
     }
 #else
     const float r_odd = __shfl_down_sync(0xffffffffu, out_r, 16);
@@ -883,17 +885,17 @@ __device__ __forceinline__ void render_px2_tile(const Px2ForwardArgs& a, const B
     }
 }
 
-template <bool HasBg, bool Compact = false, bool Resident = false>
+template <bool HasBg, bool Compact = false, bool Resident = false, bool TrackHit = true>
 __global__ __launch_bounds__(128)
 void rgb_px2_forward_kernel(Px2ForwardArgs a, bool enable_splits) {
     const BucketPlan plan = *a.plan;
     if constexpr (!Resident) {
-        render_px2_tile<HasBg, Compact>(a, plan, enable_splits, blockIdx.x);
+        render_px2_tile<HasBg, Compact, TrackHit>(a, plan, enable_splits, blockIdx.x);
     } else {
         const uint32_t splits = plan.total_split_parts;
         const uint32_t workers = a.split_workers;
         if (blockIdx.x >= workers) {
-            render_px2_tile<HasBg, Compact>(a, plan, true, splits + blockIdx.x - workers);
+            render_px2_tile<HasBg, Compact, TrackHit>(a, plan, true, splits + blockIdx.x - workers);
             return;
         }
         if (blockIdx.x >= splits) return;
@@ -904,7 +906,7 @@ void rgb_px2_forward_kernel(Px2ForwardArgs a, bool enable_splits) {
             __syncthreads();
             const uint32_t part = assignment;
             if (part >= splits) return;
-            render_px2_tile<HasBg, Compact>(a, plan, true, part);
+            render_px2_tile<HasBg, Compact, TrackHit>(a, plan, true, part);
             __syncthreads();
         }
     }
@@ -1096,6 +1098,15 @@ extern "C" int px2_forward_only(const lite_raster::px2::Px2ForwardArgs* args,
         return cudaGetLastError();
     }
     const int grid_x = num_tiles + (enable_splits ? min(args->max_split_parts, kSplitSlack) : 0);
+#ifdef LITE_RASTER_PX2_AUTOGRAD
+    if (!args->hit && !args->compact_geometry) {
+        if (args->bg_color)
+            rgb_px2_forward_kernel<true, false, false, false><<<grid_x,128,0,stream>>>(*args,enable_splits);
+        else
+            rgb_px2_forward_kernel<false, false, false, false><<<grid_x,128,0,stream>>>(*args,enable_splits);
+        return cudaGetLastError();
+    }
+#endif
     if (args->compact_geometry) {
         if (args->bg_color)
             rgb_px2_forward_kernel<true, true><<<grid_x, 128, 0, stream>>>(*args, enable_splits);

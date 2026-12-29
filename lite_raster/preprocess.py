@@ -64,7 +64,8 @@ def compact_geometry(ids, means, log_scales, quats, logits):
 class _IndexedSH(torch.autograd.Function):
     @staticmethod
     def forward(ctx, ids, dirs, visible, dc, rest, degree, adam, pack):
-        colors = torch.empty_like(dirs)
+        px2 = pack is not None and len(pack) == 6 and pack[5] == "px2"
+        colors = None if px2 else torch.empty_like(dirs)
         gate = ids.new_empty(dirs.shape[:-1], dtype=torch.uint8)
         buffers = (dirs, dc.contiguous(), rest.contiguous(), visible, colors, gate, ids)
         cameras = len(dirs) if dirs.ndim == 3 else 1
@@ -74,7 +75,10 @@ class _IndexedSH(torch.autograd.Function):
         else:
             with torch.cuda.device(dirs.device):
                 lib = library("cluster_preprocess", gpu_cc(dirs.device))
-                kernel = lib.colors_pack_half2 if len(pack) == 6 and pack[5] else lib.colors_pack
+                if px2:
+                    kernel = lib.colors_pack_px2
+                else:
+                    kernel = lib.colors_pack_half2 if len(pack) == 6 and pack[5] else lib.colors_pack
                 args = (P * 12)(*map(pointer, (*buffers, *pack[:5])))
                 check_launch(kernel(args,len(ids),degree,1+rest.shape[1],cameras,
                                     torch.cuda.current_stream().cuda_stream,rest.dtype == torch.bfloat16))

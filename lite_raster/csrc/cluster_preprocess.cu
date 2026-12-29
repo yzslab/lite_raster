@@ -2,6 +2,7 @@
 #include "sh_color.cu"
 #include "adam.cuh"
 #include "bucket_packed.cuh"
+#include "px2_common.cuh"
 #include <cmath>
 
 namespace {
@@ -128,8 +129,18 @@ __global__ void indexed_sh(Buffers a, const int64_t *ids, int n, int capacity, P
     if constexpr (width) load_active_coefficients<width,pitch,BF16>(tile,a.rest,row,first,n,capacity,mask);
     if (i < n) {
         const int j=blockIdx.y*n+i;
-        evaluate<Degree, false>(a, j, capacity, a.dc + int64_t(row) * 3, tile + lane * pitch);
-        if constexpr (Pack==2) {
+        float rgb[3];
+        evaluate<Degree, false, false, Pack==3>(a,j,capacity,a.dc+int64_t(row)*3,tile+lane*pitch,rgb);
+        if constexpr (Pack==3) {
+            if (vis) {
+                const float3 conic=packing.conic[j];
+                const float op=packing.opacity[j];
+                const float log_op=op>=lite_raster::px2::kMinAlpha ? __log2f(op) : -16.f;
+                static_cast<lite_raster::px2::Px2Splat*>(packing.out)[j]={
+                    packing.xy[j],conic.x,conic.y,conic.z,j,
+                    __floats2half2_rn(rgb[0],rgb[1]),__floats2half2_rn(rgb[2],log_op)};
+            }
+        } else if constexpr (Pack==2) {
             if (vis) static_cast<PackedHalf2Splat*>(packing.out)[j]=
                 make_packed_half2_splat(packing.xy,packing.conic,reinterpret_cast<const float3*>(a.rgb),packing.opacity,j);
         } else if constexpr (Pack) {
@@ -205,6 +216,10 @@ extern "C" int colors_pack(void **p,int n,int degree,int capacity,int cameras,cu
 extern "C" int colors_pack_half2(void **p,int n,int degree,int capacity,int cameras,cudaStream_t st,bool bf16) {
     if (bf16) return launch_colors<true,2>(p,n,degree,capacity,cameras,st);
     return launch_colors<false,2>(p,n,degree,capacity,cameras,st);
+}
+extern "C" int colors_pack_px2(void **p,int n,int degree,int capacity,int cameras,cudaStream_t st,bool bf16) {
+    if (bf16) return launch_colors<true,3>(p,n,degree,capacity,cameras,st);
+    return launch_colors<false,3>(p,n,degree,capacity,cameras,st);
 }
 extern "C" int stats(void **p, int n, int cameras, cudaStream_t st) {
     if (n)

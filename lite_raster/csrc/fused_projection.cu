@@ -341,6 +341,65 @@ __device__ bool has_projection_gradient(const lite_raster::ProjectionArgs &a,int
     return false;
 }
 
+__device__ __forceinline__ float variance_value(const lite_raster::AdamGroup &a, int64_t offset) {
+    return a.moment_format == 1 ? lite_raster::load_value<true>(a.second, offset) : a.second[offset];
+}
+
+template<bool Single>
+__device__ void accumulate_density(const lite_raster::ProjectionArgs &a, const lite_raster::DensityProjectionStep &step,
+                                   int compact_row, int64_t row, bool &visible, float &entropy_views) {
+    float signed_sum = 0.f, absolute_sum = 0.f;
+    int count = 0;
+    if (!step.visible_counts) return;
+    for (int c = 0; c < (Single ? 1 : a.cameras); ++c) {
+        int64_t p = int64_t(c) * a.n + compact_row;
+        if (step.visible_counts[p] <= 0) continue;
+        visible = true;
+        ++count;
+        if (step.view_totals) entropy_views += 1.f / max(step.view_totals[c], 1);
+        if (step.gradient_sum) {
+            float gx = a.up[XY][2*p] * (.5f * a.w);
+            float gy = a.up[XY][2*p+1] * (.5f * a.h);
+            const auto ab = step.absolute[p];
+            float ax = ab.x * (.5f * a.w), ay = ab.y * (.5f * a.h);
+            signed_sum += sqrtf(gx*gx + gy*gy);
+            absolute_sum += sqrtf(ax*ax + ay*ay);
+        }
+    }
+    if (step.gradient_sum && count) {
+        step.gradient_sum[row] += signed_sum;
+        step.absolute_sum[row] += absolute_sum;
+        step.observations[row] += count;
+        step.seen[row] = true;
+    }
+}
+
+__device__ void density_epilogue(const lite_raster::DensityProjectionStep &step, int64_t row,
+                                 const Activated &active, V old_scale, float old_opacity,
+                                 bool visible, float entropy_views, bool optimizer_updated) {
+    const auto &scale = step.groups[1], &opacity = step.groups[3];
+    if (visible && step.scale_regularization > 0.f) {
+        for (int k = 0; k < 3; ++k) {
+            const int64_t j = 3*row + k;
+            const float denominator = sqrtf(variance_value(scale,j)) * step.inverse_bias_root + step.epsilon;
+            const float p = step.scale_regularization * active.scale[k] / denominator;
+            scale.param[j] -= step.raw_lr_scale * fminf(10.f, fmaxf(-10.f,p));
+        }
+    }
+    if (entropy_views > 0.f) {
+        const float denominator = sqrtf(variance_value(opacity,row)) * step.inverse_bias_root + step.epsilon;
+        const float p = -step.opacity_entropy * old_opacity * active.alpha * (1.f - active.alpha) * entropy_views / denominator;
+        opacity.param[row] -= step.raw_lr_opacity * fminf(10.f, fmaxf(-10.f,p));
+    }
+    if (step.ema_scales && optimizer_updated) {
+        for (int k = 0; k < 3; ++k) {
+            const int64_t j = 3*row + k;
+            step.ema_scales[j] -= step.ema_weight * (scale.param[j] - old_scale[k]);
+        }
+        step.ema_opacity[row] -= step.ema_weight * (opacity.param[row] - old_opacity);
+    }
+}
+
 template<int Mode, bool Back, bool WriteSortKeys, class Step, bool Recompute = false,
          bool Selective = false, bool Single = false, bool Count = false>
 __global__ void project(lite_raster::ProjectionArgs a, Step step) {
@@ -349,14 +408,27 @@ __global__ void project(lite_raster::ProjectionArgs a, Step step) {
     V gm(0.f), gs(0.f);
     Q gq(0.f);
     constexpr bool fused = !std::is_same_v<Step, NoStep>;
+    constexpr bool density = std::is_same_v<Step, lite_raster::DensityProjectionStep>;
     if constexpr (!Back) {
         if constexpr (fused) step.opacity += int64_t(blockIdx.y) * a.n;
         project_view<Mode, false, WriteSortKeys, Count>(camera_args<WriteSortKeys>(a, blockIdx.y), step, i, gm, gs, gq);
     } else {
-        if constexpr (Recompute && Selective && Single && fused) {
+        if constexpr (Recompute && Selective && Single && fused && !density) {
             if (!step.d_scale && !a.out[Compensation] && !a.stats[0] && !a.stats[2] && !a.gv
                 && !has_projection_gradient(a,i) && (!step.d_opacity || step.d_opacity[i]==0.f))
                 return;
+        }
+        int64_t row = 0;
+        V old_scale(0.f);
+        float old_opacity = 0.f, entropy_views = 0.f;
+        bool visible = false;
+        if constexpr (density) {
+            row = step.ids[i];
+            accumulate_density<Single>(a, step, i, row, visible, entropy_views);
+            // Exact tile counts are also the support of the raster adjoint.
+            if (step.visible_counts && !visible) return;
+            if (step.ema_scales) old_scale = glm::make_vec3(step.raw[1] + 3*row);
+            if (step.ema_scales || entropy_views > 0.f) old_opacity = step.raw[3][row];
         }
         Activated activated{};
         const Activated *active = nullptr;
@@ -396,6 +468,8 @@ __global__ void project(lite_raster::ProjectionArgs a, Step step) {
                 signal |= g.x!=0.f || g.y!=0.f || g.z!=0.f;
             }
             if (!Selective || signal) update_geometry(a, step, i, gm, gs, gq, opacity_grad, active);
+            if constexpr (density)
+                density_epilogue(step, row, activated, old_scale, old_opacity, visible, entropy_views, signal);
         } else {
             if (a.gm) put3(a.gm + 3*i, gm);
             if (a.gs) put3(a.gs + 3*i, gs);
@@ -454,6 +528,31 @@ __global__ void project_pending_rows(lite_raster::ProjectionArgs args,lite_raste
         camera_step.opacity+=int64_t(c)*n;
         project_view<0,false,false,true>(camera_args<false>(args,c),camera_step,i,gm,gs,gq,0.f,&active);
     }
+}
+
+// Consecutive CTAs project the same physical block into different views.
+__global__ void project_pending_views(lite_raster::ProjectionArgs args, lite_raster::ProjectionStep step,
+                                      const int *clusters, const int *count, int cluster, int64_t *ids) {
+    const int c=blockIdx.x%args.cameras;
+    const int i=(blockIdx.x/args.cameras)*blockDim.x+threadIdx.x;
+    const int capacity=args.n;
+    if (i>=capacity) return;
+    const int n=*count;
+    if (i>=n) {
+        args.tile_counts[int64_t(args.cameras)*n+int64_t(c)*(capacity-n)+i-n]=0;
+        return;
+    }
+    const int64_t row=int64_t(clusters[i/cluster])*cluster+i%cluster;
+    const Activated active=activate_row(step,row);
+    if (!c) {
+        ids[i]=row;
+        put3(const_cast<float*>(args.scale)+3*i,active.scale);
+    }
+    args.n=n;
+    step.opacity+=int64_t(c)*n;
+    V gm(0.f),gs(0.f);
+    Q gq(0.f);
+    project_view<0,false,false,true>(camera_args<false>(args,c),step,i,gm,gs,gq,0.f,&active);
 }
 
 __global__ void projection_counts(const int *rows,const int64_t *totals,int64_t *meta,bool two_stage) {
@@ -549,6 +648,16 @@ extern "C" int projection_adam(const lite_raster::ProjectionArgs *a, int mode, c
     return dispatch(a, mode, stream, back, *step);
 }
 
+extern "C" int projection_adam_density(const lite_raster::ProjectionArgs *a,
+                                       const lite_raster::DensityProjectionStep *step, cudaStream_t stream) {
+    if (!a->n) return cudaSuccess;
+    using Density = lite_raster::DensityProjectionStep;
+    const int blocks = (a->n + 127) / 128;
+    if (a->cameras == 1) project<0,true,false,Density,true,true,true><<<blocks,128,0,stream>>>(*a,*step);
+    else project<0,true,false,Density,true,true><<<blocks,128,0,stream>>>(*a,*step);
+    return cudaGetLastError();
+}
+
 extern "C" int projection_pending(const lite_raster::ProjectionArgs *args,const lite_raster::ProjectionStep *step,
                                   const int *clusters,const int *count,int cluster,int64_t *ids,cudaStream_t stream) {
     const int blocks=(args->n-1)/128+1;
@@ -556,6 +665,14 @@ extern "C" int projection_pending(const lite_raster::ProjectionArgs *args,const 
         project_pending_rows<true><<<blocks,128,0,stream>>>(*args,*step,clusters,count,cluster,ids);
     else
         project_pending_rows<false><<<blocks,128,0,stream>>>(*args,*step,clusters,count,cluster,ids);
+    return cudaGetLastError();
+}
+
+extern "C" int projection_pending_interleaved(const lite_raster::ProjectionArgs *args,const lite_raster::ProjectionStep *step,
+                                              const int *clusters,const int *count,int cluster,int64_t *ids,cudaStream_t stream) {
+    constexpr int threads=64;
+    const int blocks=(args->n-1)/threads+1;
+    project_pending_views<<<blocks*args->cameras,threads,0,stream>>>(*args,*step,clusters,count,cluster,ids);
     return cudaGetLastError();
 }
 

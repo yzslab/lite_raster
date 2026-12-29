@@ -41,6 +41,23 @@ class _JointLoss(torch.autograd.Function):
         return (*outputs, errors)
 
     @staticmethod
+    def px2_adjoint(ctx, grad_loss):
+        image, target, *derivatives = ctx.saved_tensors
+        c, h, w = image.shape
+        packed = image.new_empty((c // 3, 3, (h + 1) // 2, w, 2), dtype=torch.float16)
+        inverse_scale = image.new_empty(())
+        scale = float(1 << ((h * w).bit_length() - 1))
+        mode, lambda_l2 = ctx.rgb_spec
+        variant = ("ssim3",) if ctx.window_size == 3 else ()
+        inputs = (P * 8)(*map(pointer, (image, target, *derivatives, grad_loss, packed, inverse_scale)))
+        device = image.device
+        with torch.cuda.device(device):
+            lib = library("joint_loss", gpu_cc(device), flags=mode, variant=variant)
+            check_launch(lib.joint_loss_px2_adjoint(inputs, h, w, c, ctx.weight, lambda_l2, scale,
+                                                    torch.cuda.current_stream(device).cuda_stream))
+        return packed, inverse_scale
+
+    @staticmethod
     def backward(ctx, grad_loss, grad_rgb, grad_ssim, grad_errors):
         image, target, *derivatives = ctx.saved_tensors
         grad_image = torch.empty_like(image)
@@ -49,6 +66,26 @@ class _JointLoss(torch.autograd.Function):
         _launch(image, target, derivatives, (grad_loss, grad_rgb, grad_ssim, grad_image, grad_errors),
                 ctx.weight, ctx.rgb_spec, True, ctx.window_size)
         return grad_image, None, None, None, None, None
+
+
+def joint_loss_px2(image, target, weight, rgb_spec, upstream):
+    """Compute 3×3 training metrics and the packed RGB adjoint with fixed upstream."""
+    image, target = _planes(image, target)
+    c, h, w = image.shape
+    if c % 3 or not image.is_contiguous() or not target.is_contiguous():
+        raise ValueError("Fused PX2 loss requires contiguous RGB planes")
+    packed = image.new_empty((c // 3, 3, (h + 1) // 2, w, 2), dtype=torch.float16)
+    inverse = image.new_empty(())
+    stats = image.new_empty((c, (h + 15) // 16, (w + 15) // 16, 2))
+    metrics = tuple(image.new_empty(()) for _ in range(3))
+    scale = float(1 << ((h * w).bit_length() - 1))
+    mode, lambda_l2 = rgb_spec
+    args = (P * 8)(*map(pointer, (image, target, packed, inverse, stats, *metrics)))
+    with torch.cuda.device(image.device):
+        lib = library("joint_loss", gpu_cc(image.device), flags=mode, variant=("ssim3",))
+        check_launch(lib.joint_loss_px2(args, h, w, c, weight, lambda_l2, upstream, scale,
+                                        torch.cuda.current_stream(image.device).cuda_stream))
+    return metrics, (packed, inverse)
 
 
 def _planes(image, target):

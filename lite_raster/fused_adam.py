@@ -31,6 +31,7 @@ class BackwardAdam:
         self.fuse_tile_count = fuse_tile_count
         self.sh_direction_grad = sh_direction_grad
         self.selective_adam = selective_adam
+        self.density = None
         self.native_rgb = native_rgb
         self.tile = tile
         self.bucket_forward_strips = bucket_forward_strips
@@ -65,6 +66,8 @@ class BackwardAdam:
             raise RuntimeError("Raw geometry changed before the recomputed fused Adam backward")
         if self.native_rgb and geometry is not None and colors is not None and self._apply_native_rgb(geometry, colors):
             return
+        if self.density is not None:
+            raise RuntimeError("PX2 density statistics require native RGB Adam")
         if self.sh_direction_grad and colors is not None and colors[-1]>0 and colors[1].requires_grad:
             if geometry is None:
                 raise RuntimeError("SH direction gradients require a pending fused projection backward")
@@ -92,11 +95,14 @@ class BackwardAdam:
                 or any(g is not None for i,g in enumerate(upstream) if i not in (1,3))):
             return False
         groups, written = self._bind(self.geometry + self.colors, (*saved[12:], *params), (True,) * 6, native=True)
-        rgb_training_extension(gpu_cc(ids.device), self.tile, self.bucket_forward_strips).adam(
+        extension = rgb_training_extension(gpu_cc(ids.device), self.tile, self.bucket_forward_strips)
+        launch = extension.adam if self.density is None else extension.adam_density
+        launch(
             [saved[3],saved[4],saved[6],saved[7],saved[8],saved[9],saved[10],*saved[12:]],
             [ids,dirs,gate,grad.contiguous()],
             [upstream[1].contiguous(),upstream[3].contiguous(),d_opacity.contiguous()],
-            groups,degree,*spec[:4])
+            groups,degree,*spec[:4],*(self.density or ()))
+        self.density = None
         if len(ids):
             torch.autograd.graph.increment_version(written)
             self._record_bounds_update(saved[12:], ids, (True, True))
@@ -183,28 +189,32 @@ class BackwardAdam:
                 self.bounds_updates[name] = (ref(param), param._version - 1, param._version, row_ref)
 
 
-def project_pending_rgb(ctx, bounds, pre, raw, adam, spec, tile, updates, *, onesweep=False, compact_box_mult=1.):
+def project_pending_rgb(ctx, bounds, pre, raw, adam, spec, tile, updates, *, onesweep=False,
+                        compact_box_mult=1., compensate=False, compensate_grad=True, interleave=False):
     """Run the direct RGB projection with device-side candidate row counts."""
     view, K, _, center = pre
     w, h, eps, clip, _ = spec
     view, K, center = view.contiguous(), K.contiguous(), center.contiguous()
     clusters, count = bounds.visible_rows(pre, raw[0], raw[1], eps, updates, pending=True)
-    ids, scales, radii, xy, z, conic, dirs, opacity, *isects = _extension(
+    ids, scales, radii, xy, z, conic, dirs, opacity, *tail = _extension(
         gpu_cc(raw[0].device), bounds.opacity_aware_radius).project_pending(
-            raw, view, K, center, clusters, count, bounds.size, w, h, eps, clip, tile_shape(tile), onesweep, compact_box_mult)
+            raw, view, K, center, clusters, count, bounds.size, w, h, eps, clip, tile_shape(tile),
+            onesweep, compact_box_mult, compensate, compensate_grad, interleave)
+    *isects, compensation = tail
     bounds.last_rows = ids
     empty = scales.new_empty(0)
     ctx.spec, ctx.adam = spec, adam
     ctx.position_moment_state = {}
     xy.position_moment_state = ctx.position_moment_state
-    ctx.save_for_backward(ids, empty, empty, scales, scales, empty, view, K, center, radii, conic, None, *raw)
-    return ids, (radii,xy,z,conic,dirs,None,None,None,None,None,opacity,scales,*isects)
+    ctx.save_for_backward(ids, empty, empty, scales, scales, empty, view, K, center, radii, conic, compensation, *raw)
+    return ids, (radii,xy,z,conic,dirs,None,None,compensation,None,None,opacity,scales,*isects)
 
 
 class _ProjectAdam(torch.autograd.Function):
     @staticmethod
     def forward(ctx, ids, means, log_scales, quats, logits, view, K, center, spec, compensate, adam,
-                chained_isect, tile_size, sort, isect_sort, opacity_aware_radius=False, omit_keys=False, compact_box_mult=1.):
+                chained_isect, tile_size, sort, isect_sort, opacity_aware_radius=False, omit_keys=False,
+                compact_box_mult=1., compensate_grad=True):
         ctx.set_materialize_grads(False)
         raw = means, log_scales, quats, logits
         if adam.fused_gather:
@@ -240,7 +250,7 @@ class _ProjectAdam(torch.autograd.Function):
                                            opacity_aware_radius=opacity_aware_radius, omit_keys=omit_keys, compact_box_mult=compact_box_mult)
         ctx.spec, ctx.adam = spec, adam
         radii, xy, _, conic, _, _, _, comp = outputs[:8]
-        ctx.save_for_backward(ids, alpha, length, *inputs, radii, conic, comp, *raw)
+        ctx.save_for_backward(ids, alpha, length, *inputs, radii, conic, comp if compensate_grad else None, *raw)
         ctx.position_moment_state = {}
         xy.position_moment_state = ctx.position_moment_state
         return *outputs, opacity, scales, *intersections

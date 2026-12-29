@@ -188,7 +188,7 @@ std::array<Tensor, Reproducible ? 6 : 4> project_encode(const std::array<Tensor,
 
 std::vector<Tensor> project_pending(const std::array<Tensor,4>& raw,const Tensor& view,const Tensor& K,
                                     const Tensor& center,const Tensor& clusters,const Tensor& row_count,
-                                    int cluster,int w,int h,float eps,float clip,const std::array<int,2>& tile, bool onesweep, float compact_box_mult) {
+                                    int cluster,int w,int h,float eps,float clip,const std::array<int,2>& tile, bool onesweep, float compact_box_mult, bool compensate, bool save_compensation, bool interleave) {
     c10::cuda::CUDAGuard guard(raw[0].device());
     cudaStream_t stream=c10::cuda::getCurrentCUDAStream();
     const int64_t capacity=raw[0].size(0), cameras=view.size(0), dense=capacity*cameras;
@@ -201,20 +201,23 @@ std::vector<Tensor> project_pending(const std::array<Tensor,4>& raw,const Tensor
     auto z=at::empty({cameras,capacity},f), opacity=at::empty_like(z);
     auto conic=at::empty({cameras,capacity,3},f), dirs=at::empty_like(conic);
     auto counts=at::empty_like(radii);
+    Tensor compensation = compensate ? at::empty_like(z) : Tensor();
 
     ProjectionArgs args{};
     args.mean=args.scale=scales.data_ptr<float>();
     args.view=view.data_ptr<float>(); args.K=K.data_ptr<float>(); args.center=center.data_ptr<float>();
     args.out[0]=radii.data_ptr(); args.out[1]=xy.data_ptr(); args.out[2]=z.data_ptr();
     args.out[3]=conic.data_ptr(); args.out[4]=dirs.data_ptr();
+    if (compensate) args.out[7]=compensation.data_ptr<float>();
     args.n=capacity; args.w=w; args.h=h; args.eps=eps; args.clip=clip; args.cameras=cameras;
     args.compact_box_mult=compact_box_mult;
     args.tile_counts=counts.data_ptr<int>(); args.tile_width_px=tile[0]; args.tile_height_px=tile[1];
     ProjectionStep step{};
     for (int k=0;k<4;++k) step.raw[k]=raw[k].data_ptr<float>();
     step.recompute=true; step.opacity=opacity.data_ptr<float>();
-    check(projection_pending(&args,&step,clusters.data_ptr<int>(),row_count.data_ptr<int>(),
-                             cluster,ids.data_ptr<int64_t>(),stream));
+    const auto project = interleave && cameras>1 ? projection_pending_interleaved : projection_pending;
+    check(project(&args,&step,clusters.data_ptr<int>(),row_count.data_ptr<int>(),
+                  cluster,ids.data_ptr<int64_t>(),stream));
 
     // Reuse the ordinary auto-sort threshold. For larger capacity, get the
     // two-stage metadata up front, then select the sorter using the real count.
@@ -262,7 +265,8 @@ std::vector<Tensor> project_pending(const std::array<Tensor,4>& raw,const Tensor
         isects=encode_packed(args,radii,conic.data_ptr<float>(),opacity.data_ptr<float>(),tile,stream,
                              counts,true,ends,length);
     }
-    return {ids,scales,radii,xy,z,conic,dirs,opacity,isects[0],isects[1],isects[2],isects[3]};
+    return {ids,scales,radii,xy,z,conic,dirs,opacity,isects[0],isects[1],isects[2],isects[3],
+            compensate && save_compensation ? compact(compensation) : Tensor()};
 }
 } // namespace
 
@@ -271,7 +275,8 @@ PYBIND11_MODULE(_lite_raster_project_encode, m) {
           pybind11::arg("raw"), pybind11::arg("view"), pybind11::arg("K"), pybind11::arg("center"),
           pybind11::arg("clusters"), pybind11::arg("row_count"), pybind11::arg("cluster"),
           pybind11::arg("w"), pybind11::arg("h"), pybind11::arg("eps"), pybind11::arg("clip"),
-          pybind11::arg("tile"), pybind11::arg("onesweep") = false, pybind11::arg("compact_box_mult") = 1.f);
+          pybind11::arg("tile"), pybind11::arg("onesweep") = false, pybind11::arg("compact_box_mult") = 1.f,
+          pybind11::arg("compensate") = false, pybind11::arg("save_compensation") = true, pybind11::arg("interleave") = false);
     m.def("binning", &binning, pybind11::call_guard<pybind11::gil_scoped_release>());
     m.def("precise", &project_encode<true>, pybind11::call_guard<pybind11::gil_scoped_release>());
     m.def("precise_reproducible", &project_encode<true, true>, pybind11::call_guard<pybind11::gil_scoped_release>());

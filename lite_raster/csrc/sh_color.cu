@@ -76,8 +76,8 @@ struct Buffers {
     uint8_t *gate;     // Three clamp-derivative bits.
 };
 
-template<int Degree, bool Backward, bool Add = false>
-__device__ void evaluate(Buffers a, int i, int capacity, float *dc, float *rest) {
+template<int Degree, bool Backward, bool Add = false, bool LocalOutput = false>
+__device__ void evaluate(Buffers a, int i, int capacity, float *dc, float *rest, float *local_rgb = nullptr) {
     int64_t offset = int64_t(i) * 3;
     constexpr int active = (Degree + 1) * (Degree + 1);
     float b[active];
@@ -121,7 +121,7 @@ __device__ void evaluate(Buffers a, int i, int capacity, float *dc, float *rest)
                 value = __fadd_rn(value, 0.5f);
                 if (value >= 0.f) gate |= 1 << c;  // torch.clamp_min passes grad at equality.
             }
-            a.rgb[offset + c] = value < 0.f ? 0.f : value;
+            (LocalOutput ? local_rgb : a.rgb + offset)[c] = value < 0.f ? 0.f : value;
         }
     }
     if constexpr (Backward) {

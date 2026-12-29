@@ -39,7 +39,7 @@ _INCLUDES = {
     "tile_loss": ("rgb_error.cuh",),
     "joint_loss": ("rgb_error.cuh",),
     "rgb_removal": ("raster_args.cuh",),
-    "cluster_preprocess": ("sh_color.cu", "sh_direction.cuh", "adam.cuh", "rounding.cuh", "projection_api.h", "bucket_packed.cuh"),
+    "cluster_preprocess": ("sh_color.cu", "sh_direction.cuh", "adam.cuh", "rounding.cuh", "projection_api.h", "bucket_packed.cuh", "px2_common.cuh"),
     "cluster_bounds": ("cluster_cull.cu",),
     "cluster_bounds_cached": ("cluster_bounds.cu", "cluster_cull.cu"),
     "cluster_cull": (), "cluster_adam": ("adam.cuh", "rounding.cuh", "projection_api.h"), "sh_color": (), "depth_normal": (),

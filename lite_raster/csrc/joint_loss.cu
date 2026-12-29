@@ -1,5 +1,6 @@
 // 11-tap Gaussian and SSIM derivatives adapted from LiteGS/fused-ssim (LICENSE-fused-ssim).
 #include <cuda_runtime.h>
+#include <cuda_fp16.h>
 #include "rgb_error.cuh"
 
 namespace {
@@ -70,6 +71,29 @@ __device__ float2 block_sum(float2 value, int tid) {
     return value;
 }
 
+__device__ float4 ssim_derivative(const float (&v)[5]) {
+    const float a = v[0], b = v[2];
+    const float A = __fmaf_rn(a, a, __fmul_rn(b, b)) + .0001f;
+#ifdef LITE_RASTER_SSIM3
+    const float B = __fmaf_rn(-a, a, v[1]) + __fmaf_rn(-b, b, v[3]) + .0009f;
+#else
+    // Preserve the backward convention of the installed fused-ssim.
+    const float B = fmaxf(0.f, __fmaf_rn(-a, a, v[1])) + fmaxf(0.f, __fmaf_rn(-b, b, v[3])) + .0009f;
+#endif
+    const float C = 2.f*a*b + .0001f;
+    const float D = 2.f*(v[4] - a*b) + .0009f;
+    const float raw = (C * D) / (A * B);
+#ifdef LITE_RASTER_SSIM3
+    const float local = raw;
+#else
+    const float local = fmaxf(-1.f, fminf(1.f, raw));
+    if (raw < -1.f || raw > 1.f) return make_float4(0.f,0.f,0.f,local);
+#endif
+    return make_float4((2.f*b*D) / (A*B) - (2.f*b*C) / (A*B)
+                       - (2.f*a*C*D) / (A*A*B) + (2.f*a*C*D) / (A*B*B),
+                       -(C*D) / (A*B*B), (2.f*C) / (A*B), local);
+}
+
 __global__ void image_statistics(const float *image, const float *target, int h, int w,
                                   float *d_mean, float *d_square, float *d_product, float2 *sums, float *errors,
                                   float lambda_l2) {
@@ -99,33 +123,13 @@ __global__ void image_statistics(const float *image, const float *target, int h,
     if (x < w && y < h) {
         float v[5] = {};
         vertical(rows, v);
-        const float a = v[0], b = v[2];
-        const float A = __fmaf_rn(a, a, __fmul_rn(b, b)) + .0001f;
-        // Use one rounding for each variance. Reusing a rounded mean square
-        // here changes which low-contrast windows cross the SSIM clamp.
-#ifdef LITE_RASTER_SSIM3
-        const float B = __fmaf_rn(-a, a, v[1]) + __fmaf_rn(-b, b, v[3]) + .0009f;
-#else
-        const float B = fmaxf(0.f, __fmaf_rn(-a, a, v[1])) + fmaxf(0.f, __fmaf_rn(-b, b, v[3])) + .0009f;
-#endif
-        const float C = 2.f*a*b + .0001f;
-        const float D = 2.f*(v[4] - a*b) + .0009f;
+        const auto local = ssim_derivative(v);
         const int index = (blockIdx.z * h + y) * w + x;
-        // Match the installed fused-ssim convention, including its backward at saturation.
-        const float raw = (C * D) / (A * B);
-#ifdef LITE_RASTER_SSIM3
-        const bool saturated = false;
-        const float local_ssim = raw;
-#else
-        const bool saturated = raw < -1.f || raw > 1.f;
-        const float local_ssim = fmaxf(-1.f, fminf(1.f, raw));
-#endif
-        stats = {pixel_error<rgb_loss>(image[index], target[index], lambda_l2), local_ssim};
+        stats = {pixel_error<rgb_loss>(image[index], target[index], lambda_l2), local.w};
         if (errors) errors[index] = stats.x;
-        d_mean[index] = saturated ? 0.f : (2.f*b*D) / (A*B) - (2.f*b*C) / (A*B)
-                      - (2.f*a*C*D) / (A*A*B) + (2.f*a*C*D) / (A*B*B);
-        d_square[index] = saturated ? 0.f : -(C*D) / (A*B*B);
-        d_product[index] = saturated ? 0.f : (2.f*C) / (A*B);
+        d_mean[index] = local.x;
+        d_square[index] = local.y;
+        d_product[index] = local.z;
     }
     const int tid = threadIdx.y * Tile + threadIdx.x;
     stats = block_sum(stats, tid);
@@ -147,10 +151,12 @@ __global__ void finish_mean(const float2 *sums, int count, int pixels, float wei
     }
 }
 
+template<bool Packed = false>
 __global__ void image_gradient(const float *image, const float *target, int h, int w,
                                const float *d_mean, const float *d_square, const float *d_product,
                                const float *g_loss, const float *g_rgb, const float *g_ssim,
-                               float weight, float lambda_l2, float *gradient, const float *g_errors) {
+                               float weight, float lambda_l2, float *gradient, const float *g_errors,
+                               float grad_scale = 1.f, float *inverse_scale = nullptr) {
     __shared__ float tile[Shared][Shared][3];
     __shared__ float rows[Shared][Tile][3];
     const float *const derivatives[] = {d_mean, d_square, d_product};
@@ -174,23 +180,119 @@ __global__ void image_gradient(const float *image, const float *target, int h, i
     }
     __syncthreads();
     int x = blockIdx.x * Tile + threadIdx.x, y = blockIdx.y * Tile + threadIdx.y;
+    float value = 0.f;
     if (x < w && y < h) {
         float deriv[3] = {};
         vertical(rows, deriv);
         const int i = (blockIdx.z * h + y) * w + x;
         const float a = image[i], b = target[i];
         const float rgb_grad = pixel_error_grad<rgb_loss>(a, b, lambda_l2);
-        gradient[i] = (deriv[0] + 2.f*a*deriv[1] + b*deriv[2]) + wl * rgb_grad
-                    + (g_errors ? g_errors[i] * rgb_grad : 0.f);
+        value = (deriv[0] + 2.f*a*deriv[1] + b*deriv[2]) + wl * rgb_grad
+              + (g_errors ? g_errors[i] * rgb_grad : 0.f);
+        if constexpr (!Packed) gradient[i] = value;
+    }
+    if constexpr (Packed) {
+        // A warp spans two 16-pixel rows. The upper row packs both values.
+        static_assert(Tile == 16);
+        const float second = __shfl_down_sync(0xffffffff, value, Tile);
+        if (x < w && y < h && !(y & 1)) {
+            const int pair = (blockIdx.z * ((h + 1) / 2) + y / 2) * w + x;
+            reinterpret_cast<__half2*>(gradient)[pair] = __floats2half2_rn(value * grad_scale, second * grad_scale);
+        }
+        if (!x && !y && !blockIdx.z) *inverse_scale = 1.f / grad_scale;
     }
 }
+#ifdef LITE_RASTER_SSIM3
+// Retain the one-pixel derivative halo in shared memory. The input's
+// two-pixel halo covers both the forward and adjoint Gaussian filters.
+__global__ void image_loss_px2(const float *image, const float *target, int h, int w,
+                               float weight, float lambda_l2, float upstream, float scale,
+                               __half2 *packed, float *inverse, float2 *stats) {
+    constexpr int Grad = Tile + 2, Pixels = Tile + 4;
+    __shared__ float2 pixels[Pixels][Pixels];
+    __shared__ float moment_rows[Pixels][Grad][5];
+    __shared__ float derivatives[Grad][Grad][3];
+    const int x0 = blockIdx.x * Tile, y0 = blockIdx.y * Tile;
+    const int t = threadIdx.y * Tile + threadIdx.x;
+    const int ch = blockIdx.z;
+    for (int i = t; i < Pixels * Pixels; i += Tile * Tile) {
+        const int x = x0 + i % Pixels - 2, y = y0 + i / Pixels - 2;
+        const bool valid = unsigned(x) < unsigned(w) && unsigned(y) < unsigned(h);
+        const int pos = (ch * h + y) * w + x;
+        pixels[i / Pixels][i % Pixels] = valid ? make_float2(image[pos],target[pos]) : float2{};
+    }
+    __syncthreads();
+    for (int i = t; i < Pixels * Grad; i += Tile * Tile) {
+        const int y = i / Grad, x = i % Grad;
+        const float2 l = pixels[y][x], c = pixels[y][x+1], r = pixels[y][x+2];
+        const float ends[] = {l.x+r.x,l.x*l.x+r.x*r.x,l.y+r.y,l.y*l.y+r.y*r.y,l.x*l.y+r.x*r.y};
+        const float mid[] = {c.x,c.x*c.x,c.y,c.y*c.y,c.x*c.y};
+        #pragma unroll
+        for (int j=0;j<5;++j)
+            moment_rows[y][x][j] = ends[j] * gaussian[0] + mid[j] * gaussian[1];
+    }
+    __syncthreads();
+    const int count = gridDim.z * h * w;
+    const float ws = -weight * upstream / count;
+    float2 partial{};
+    for (int i = t; i < Grad * Grad; i += Tile * Tile) {
+        const int y = i / Grad, x = i % Grad;
+        const bool valid = unsigned(x0+x-1) < unsigned(w) && unsigned(y0+y-1) < unsigned(h);
+        float4 d{};
+        if (valid) {
+            float local[5];
+            #pragma unroll
+            for (int j=0;j<5;++j)
+                local[j]=(moment_rows[y][x][j]+moment_rows[y+2][x][j])*gaussian[0]
+                         +moment_rows[y+1][x][j]*gaussian[1];
+            d=ssim_derivative(local);
+            if (x > 0 && x <= Tile && y > 0 && y <= Tile) {
+                const auto c=pixels[y+1][x+1];
+                partial.x+=pixel_error<rgb_loss>(c.x,c.y,lambda_l2);
+                partial.y+=d.w;
+            }
+        }
+        derivatives[y][x][0]=d.x*ws;
+        derivatives[y][x][1]=d.y*ws;
+        derivatives[y][x][2]=d.z*ws;
+    }
+    __syncthreads();
+    const int x = threadIdx.x, y = threadIdx.y;
+    const bool valid = x0+x<w && y0+y<h;
+    float adjoint=0.f;
+    if (valid) {
+        float d[3];
+        #pragma unroll
+        for (int j=0;j<3;++j) {
+            float filtered[3];
+            #pragma unroll
+            for (int row=0;row<3;++row)
+                filtered[row]=(derivatives[y+row][x][j]+derivatives[y+row][x+2][j])*gaussian[0]
+                             +derivatives[y+row][x+1][j]*gaussian[1];
+            d[j]=(filtered[0]+filtered[2])*gaussian[0]+filtered[1]*gaussian[1];
+        }
+        const auto c=pixels[y+2][x+2];
+        const float wl=(1.f-weight)*upstream/count;
+        adjoint = (d[0]+2.f*c.x*d[1]+c.y*d[2]) + wl*pixel_error_grad<rgb_loss>(c.x,c.y,lambda_l2);
+    }
+    const float bottom=__shfl_down_sync(0xffffffff,adjoint,Tile);
+    if (valid && !(y&1)) {
+        const int row=(y0+y)/2;
+        packed[(ch*((h+1)/2)+row)*w+x0+x]=__floats2half2_rn(adjoint*scale,bottom*scale);
+    }
+    if (!x0 && !y0 && !ch && !t) *inverse=1.f/scale;
+    partial=block_sum(partial,t);
+    if (!t) stats[(ch*gridDim.y+blockIdx.y)*gridDim.x+blockIdx.x]=partial;
+}
+#endif
+
 }
 
 extern "C" int joint_loss(float **p, int h, int w, int channels, float weight, float lambda_l2,
                           bool backward, cudaStream_t stream) {
     const dim3 block(Tile, Tile), grid((w + Tile - 1) / Tile, (h + Tile - 1) / Tile, channels);
     if (backward) {
-        image_gradient<<<grid, block, 0, stream>>>(p[0], p[1], h, w, p[2], p[3], p[4], p[5], p[6], p[7],
+        image_gradient<><<<grid, block, 0, stream>>>(p[0], p[1], h, w, p[2], p[3], p[4], p[5], p[6], p[7],
                                                     weight, lambda_l2, p[8], p[9]);
     } else {
         auto *tiles = reinterpret_cast<float2 *>(p[5]);
@@ -200,3 +302,26 @@ extern "C" int joint_loss(float **p, int h, int w, int channels, float weight, f
     }
     return cudaGetLastError();
 }
+
+
+extern "C" int joint_loss_px2_adjoint(float **p, int h, int w, int channels, float weight, float lambda_l2,
+                                      float grad_scale, cudaStream_t stream) {
+    const dim3 block(Tile,Tile), grid((w + Tile - 1) / Tile, (h + Tile - 1) / Tile, channels);
+    image_gradient<true><<<grid,block,0,stream>>>(p[0],p[1],h,w,p[2],p[3],p[4],p[5],nullptr,nullptr,
+                                                  weight,lambda_l2,p[6],nullptr,grad_scale,p[7]);
+    return cudaGetLastError();
+}
+
+
+#ifdef LITE_RASTER_SSIM3
+extern "C" int joint_loss_px2(float **p, int h, int w, int channels, float weight, float lambda_l2,
+                              float upstream, float grad_scale, cudaStream_t stream) {
+    const dim3 block(Tile,Tile), grid((w+Tile-1)/Tile,(h+Tile-1)/Tile,channels);
+    auto *stats=reinterpret_cast<float2*>(p[4]);
+    image_loss_px2<<<grid,block,0,stream>>>(p[0],p[1],h,w,weight,lambda_l2,upstream,grad_scale,
+                                           reinterpret_cast<__half2*>(p[2]),p[3],stats);
+    if (auto err=cudaGetLastError()) return err;
+    finish_mean<<<1,256,0,stream>>>(stats,grid.x*grid.y*channels,h*w*channels,weight,p[5],p[6],p[7]);
+    return cudaGetLastError();
+}
+#endif

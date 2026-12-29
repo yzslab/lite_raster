@@ -25,6 +25,8 @@ _HEADERS = {
         SHARED_CSRC / "quantized_sort.cuh",
         SHARED_CSRC / "radix_agents.cuh",
     ),
+    "eager_frequency": (HERE / "fast_frequency_impl.cuh", HERE / "fast_session_api.h",
+                        SHARED_CSRC / "px2_common.cuh", SHARED_CSRC / "pinhole.cuh"),
     "rgb_px2_forward": (SHARED_CSRC / "px2_common.cuh",),
     "px2_autograd_forward": (SHARED_CSRC / "px2_common.cuh",),
     "px2_autograd_backward": (SHARED_CSRC / "px2_common.cuh",),
@@ -41,6 +43,7 @@ _HEADERS = {
 # Keep these definitions together with the native RGB build. The generic
 # renderer and user environment do not select the old benchmark ablations.
 _CUDA_OPTIONS = {
+    "eager_frequency": ("-I" + str(SHARED_CSRC),),
     "px2_autograd_forward": ("-DLITE_RASTER_PX2_AUTOGRAD",),
     "px2_autograd_backward": ("-DLITE_RASTER_PX2_AUTOGRAD",),
     "px2_bridge_io": ("-DLITE_RASTER_PX2_AUTOGRAD",),
@@ -167,7 +170,7 @@ def compiled_path(source, cc, *, nvcc=None):
         options.append("-DLITE_RASTER_RGB_PORTABLE_GPU")
     if cc == 90 and source == "intersections":
         options.append("-DLITE_RASTER_RGB_PORTABLE_LEGACY_RANK")
-    if source == "fast_rgb_kernels":
+    if source in ("fast_rgb_kernels", "eager_frequency"):
         glm = _glm_include()
         digest.update((glm / "glm/detail/setup.hpp").read_bytes())
         options += ["--expt-relaxed-constexpr", "-I" + str(glm)]

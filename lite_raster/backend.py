@@ -87,6 +87,10 @@ def library(source, cc, channels=0, flags=0, variant=(), *, tile=DEFAULT_TILE, f
         lib.launch_sample.argtypes = [P, P, P, ct.c_int, ct.c_uint64, ct.c_uint64, P]
         lib.launch_children.argtypes = [P, P, P, ct.c_int, ct.c_uint64, P]
     elif source == "joint_loss":
+        if "ssim3" in variant:
+            lib.joint_loss_px2.argtypes = [ct.POINTER(P), *([ct.c_int] * 3), *([ct.c_float] * 4), P]
+        lib.joint_loss_px2_adjoint.argtypes = [ct.POINTER(P), ct.c_int, ct.c_int, ct.c_int,
+                                               ct.c_float, ct.c_float, ct.c_float, P]
         lib.joint_loss.argtypes = [ct.POINTER(P), ct.c_int, ct.c_int, ct.c_int, ct.c_float, ct.c_float, ct.c_bool, P]
     elif source == "rgb_removal":
         lib.rgb_removal.argtypes = [P] * 9 + [ct.c_int] * 6 + [P]
@@ -122,6 +126,7 @@ def library(source, cc, channels=0, flags=0, variant=(), *, tile=DEFAULT_TILE, f
         lib.colors_bf16.argtypes = lib.colors.argtypes
         lib.colors_pack.argtypes = [*lib.colors.argtypes, ct.c_bool]
         lib.colors_pack_half2.argtypes = lib.colors_pack.argtypes
+        lib.colors_pack_px2.argtypes = lib.colors_pack.argtypes
         lib.colors_adam.argtypes = [ct.POINTER(P), ct.POINTER(AdamGroup), ct.c_int, ct.c_int, ct.c_int, ct.c_int, P]
         lib.colors_adam_ex.argtypes = [*lib.colors_adam.argtypes, ct.c_bool, ct.c_bool]
         lib.stats.argtypes = [ct.POINTER(P), ct.c_int, ct.c_int, P]

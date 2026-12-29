@@ -76,16 +76,18 @@ __global__ void gate_frequency_gradient_kernel(SessionBuffers buf, const StepCon
     }
 }
 
-template <int B, bool GradientGated = false>
-__global__ __launch_bounds__(128)
-void fast_observe_frequency_kernel(SessionBuffers buf, const StepControl* __restrict__ ctrl) {
+template <int B, bool GradientGated, bool Indexed = false>
+__device__ __forceinline__
+void observe_frequency_rows(SessionBuffers buf, const StepControl* __restrict__ ctrl,
+                            const int64_t* gaussian_ids = nullptr, const float* inverse_scale = nullptr) {
     if (buf.capacity_retry && buf.capacity_retry[0]) return;
     const int n = ctrl->n;
     const int W = ctrl->W, H = ctrl->H;
     for (int i = blockIdx.x * 128 + threadIdx.x; i < n; i += gridDim.x * 128) {
         const uint8_t vis = visibility_mask<B>(buf, i);
         if (!vis) continue;
-        if (sigmoidf_fast(buf.opacities[i]) <= ctrl->freq_op_thresh) {
+        const int row = Indexed ? static_cast<int>(gaussian_ids[i]) : i;
+        if (sigmoidf_fast(buf.opacities[row]) <= ctrl->freq_op_thresh) {
             #pragma unroll
             for (int cam = 0; cam < B; ++cam) {
                 if ((vis & (1u << cam)) == 0u) continue;
@@ -112,8 +114,8 @@ void fast_observe_frequency_kernel(SessionBuffers buf, const StepControl* __rest
             }
 
             if (!have_axes) {
-                const V4 q = load_model_rotation(buf.rotations + 4 * i);
-                const V3 rs = load_model_triplet(buf.scales + 3 * i);
+                const V4 q = load_model_rotation(buf.rotations + 4 * row);
+                const V3 rs = load_model_triplet(buf.scales + 3 * row);
                 const M3 Rq = quat_to_rotmat(q);
                 const float sx = __expf(rs.x), sy = __expf(rs.y), sz = __expf(rs.z);
                 axes[0] = Rq[0][0] * sx; axes[1] = Rq[1][0] * sy; axes[2] = Rq[2][0] * sz;
@@ -130,8 +132,8 @@ void fast_observe_frequency_kernel(SessionBuffers buf, const StepControl* __rest
                 const float l21 = -sp.c1 * inv / l11;
                 const float l22 = sqrtf(fmaxf(1e-6f, sp.c0 * inv - l21 * l21));
                 const uint32_t draw = ctrl->freq_seed ^ uint32_t(8 * ctrl->step + cam);
-                const uint32_t h1 = pcg_hash(uint32_t(i) ^ pcg_hash(draw));
-                const uint32_t h2 = pcg_hash(uint32_t(i) ^ pcg_hash(draw ^ 0x9e3779b9u ^ pcg_hash(0u)));
+                const uint32_t h1 = pcg_hash(uint32_t(row) ^ pcg_hash(draw));
+                const uint32_t h2 = pcg_hash(uint32_t(row) ^ pcg_hash(draw ^ 0x9e3779b9u ^ pcg_hash(0u)));
                 const float u = 1.f - float(h1 >> 8) * 0x1p-24f;
                 const float v = float(h2 >> 8) * 0x1p-24f;
                 const float mag = sqrtf(-2.f * __logf(fmaxf(u, 1e-7f)));
@@ -175,7 +177,7 @@ void fast_observe_frequency_kernel(SessionBuffers buf, const StepControl* __rest
                 const float vy = (sp.xy.y - K[5]) * depth / fy;
                 const float xl = 0.65f * float(W) / fx, yl = 0.65f * float(H) / fy;
                 const float gscale = float(W * H) / 3.f;
-                const int64_t probe_base = int64_t(probe_slot(buf, i)) * 27;
+                const int64_t probe_base = int64_t(probe_slot(buf, row)) * 27;
                 for (int cell = 0; cell < 27; ++cell) {
                     const float ox = float(cell / 9 - 1) * ctrl->probe_radius;
                     const float oy = float((cell / 3) % 3 - 1) * ctrl->probe_radius;
@@ -200,7 +202,7 @@ void fast_observe_frequency_kernel(SessionBuffers buf, const StepControl* __rest
                     const int64_t pid = probe_base + cell;
                     buf.probe_seen[pid] += 1u;
                     buf.probe_high[pid] += (sqrtf(pmax) * pfreq > ctrl->eta_high) ? 1u : 0u;
-                    buf.probe_loss[pid] += gscale * sample_dpx2_abs(buf.dL_dpx2, cam, W, H, ctrl->inv_grad_scale, sx, sy);
+                    buf.probe_loss[pid] += gscale * sample_dpx2_abs(buf.dL_dpx2, cam, W, H, (Indexed ? *inverse_scale : ctrl->inv_grad_scale), sx, sy);
                 }
             }
 
@@ -211,13 +213,19 @@ void fast_observe_frequency_kernel(SessionBuffers buf, const StepControl* __rest
         }
 
         if (seen > 0.f) {
-            buf.accum_view_count[i] += seen;
-            buf.eta_high_count[i] += high;
-            buf.eta_low_count[i] += low;
+            buf.accum_view_count[row] += seen;
+            buf.eta_high_count[row] += high;
+            buf.eta_low_count[row] += low;
             #pragma unroll
             for (int k = 0; k < 3; ++k) {
-                buf.max_eta_3ch[3 * i + k] = fmaxf(buf.max_eta_3ch[3 * i + k], max_eta[k]);
+                buf.max_eta_3ch[3 * row + k] = fmaxf(buf.max_eta_3ch[3 * row + k], max_eta[k]);
             }
         }
     }
+}
+
+template <int B, bool GradientGated = false>
+__global__ __launch_bounds__(128)
+void fast_observe_frequency_kernel(SessionBuffers buf, const StepControl* __restrict__ ctrl) {
+    observe_frequency_rows<B, GradientGated>(buf, ctrl);
 }
