@@ -215,12 +215,12 @@ public:
 
     // Persistent GPU parameters & Stage 4B warp-coalesced quantized state
     Tensor means_, scales_, rotations_, opacities_, sh_dc_;
-    Tensor sh_rest_rg_, sh_rest_b_, sh_rest_exp_;
+    Tensor sh_rest_;
     Tensor geom_mv_, geom_exp_;
     Tensor sh_mv_, sh_exp_;
     // Scratch buffers for fixed-pointer GPU rebind + CUB Morton sort
     Tensor means_tmp_, scales_tmp_, rotations_tmp_, opacities_tmp_, sh_dc_tmp_;
-    Tensor sh_rest_rg_tmp_, sh_rest_b_tmp_, sh_rest_exp_tmp_;
+    Tensor sh_rest_tmp_;
     Tensor geom_mv_tmp_, geom_exp_tmp_;
     Tensor sh_mv_tmp_, sh_exp_tmp_;
     Tensor morton_idx_a_, morton_idx_b_, morton_temp_;
@@ -312,19 +312,16 @@ public:
         scales_ = at::zeros({cap_, 3}, opts);
         rotations_ = at::zeros({cap_, 4}, opts);
         opacities_ = at::zeros({cap_}, opts);
-        sh_dc_ = at::zeros({3, cap_}, opts);
+        sh_dc_ = at::zeros({cap_, 3}, opts);
 
-        // Stage 4B packed SH rest & block-major warp-coalesced exponent tables
-        sh_rest_rg_ = at::zeros({15, cap_}, opts.dtype(at::kShort));
-        sh_rest_b_ = at::zeros({15, cap_}, opts.dtype(at::kChar));
-        sh_rest_exp_ = at::full({exp_stride_, fast_sh_rest_exponent_group_bytes()}, -126, opts.dtype(at::kChar));
+        sh_rest_ = at::zeros({exp_stride_, sizeof(ShRestBlock)}, opts.dtype(at::kByte));
 
         const int16_t init_ep = static_cast<int16_t>(
             static_cast<uint16_t>(static_cast<uint8_t>(int8_t(-126)))
             | (static_cast<uint16_t>(static_cast<uint8_t>(int8_t(-126))) << 8));
         geom_mv_ = at::zeros({kGeomChannels, cap_}, opts.dtype(at::kShort));
         geom_exp_ = at::full({exp_stride_, kGeomExpStride}, init_ep, opts.dtype(at::kShort));
-        sh_mv_ = at::zeros({kShPlanes, cap_}, opts.dtype(at::kInt));
+        sh_mv_ = at::zeros({exp_stride_, kShPlanes, kShBlockSize}, opts.dtype(at::kInt));
         if (fast_sh_moment_exponent_bytes() == 4)
             sh_exp_ = at::full({exp_stride_, kShExpStride}, int32_t(0x82828282u), opts.dtype(at::kInt));
         else
@@ -335,9 +332,7 @@ public:
         rotations_tmp_ = at::empty_like(rotations_);
         opacities_tmp_ = at::empty_like(opacities_);
         sh_dc_tmp_ = at::empty_like(sh_dc_);
-        sh_rest_rg_tmp_ = at::empty_like(sh_rest_rg_);
-        sh_rest_b_tmp_ = at::empty_like(sh_rest_b_);
-        sh_rest_exp_tmp_ = at::empty_like(sh_rest_exp_);
+        sh_rest_tmp_ = at::zeros_like(sh_rest_);
         geom_mv_tmp_ = at::empty_like(geom_mv_);
         geom_exp_tmp_ = at::empty_like(geom_exp_);
         sh_mv_tmp_ = at::empty_like(sh_mv_);
@@ -505,17 +500,14 @@ public:
         scales_.narrow(0, 0, n_).copy_(scales.to(at::kFloat));
         rotations_.narrow(0, 0, n_).copy_(rotations.to(at::kFloat));
         opacities_.narrow(0, 0, n_).copy_(opacities.reshape({n_}).to(at::kFloat));
-        auto dc_t = sh_dc.reshape({n_, 3}).to(at::kFloat).t().contiguous();
-        sh_dc_.narrow(1, 0, n_).copy_(dc_t);
+        sh_dc_.narrow(0, 0, n_).copy_(sh_dc.reshape({n_, 3}).to(at::kFloat));
 
         auto rest_gpu = sh_rest.reshape({n_, 45}).to(at::kCUDA, at::kFloat).contiguous();
         cudaStream_t st = c10::cuda::getCurrentCUDAStream();
         check_cu(fast_quantize_sh_rest_init(
             rest_gpu.data_ptr<float>(),
-            reinterpret_cast<uint16_t*>(sh_rest_rg_.data_ptr<int16_t>()),
-            sh_rest_b_.data_ptr<int8_t>(),
-            sh_rest_exp_.data_ptr<int8_t>(),
-            n_, moment_stride_, st), "quant_sh_init");
+            reinterpret_cast<ShRestBlock*>(sh_rest_.data_ptr()),
+            n_, st), "quant_sh_init");
         clear_moments(n_);
         if (probe_slots_.defined()) {
             reset_probe_mapping(n_);
@@ -574,12 +566,10 @@ public:
         b.rotations = rotations_.data_ptr<float>();
         b.opacities = opacities_.data_ptr<float>();
         b.sh_dc = sh_dc_.data_ptr<float>();
-        b.sh_rest_rg = reinterpret_cast<uint16_t*>(sh_rest_rg_.data_ptr<int16_t>());
-        b.sh_rest_b = sh_rest_b_.data_ptr<int8_t>();
-        b.sh_rest_exp = sh_rest_exp_.data_ptr<int8_t>();
+        b.sh_rest = reinterpret_cast<ShRestBlock*>(sh_rest_.data_ptr());
         b.geom_mv = reinterpret_cast<uint16_t*>(geom_mv_.data_ptr<int16_t>());
         b.geom_exp = reinterpret_cast<uint16_t*>(geom_exp_.data_ptr<int16_t>());
-        b.sh_mv = reinterpret_cast<uint32_t*>(sh_mv_.data_ptr<int32_t>());
+        b.sh_mv = reinterpret_cast<ShMomentBlock*>(sh_mv_.data_ptr());
         b.sh_exp = sh_exp_.data_ptr();
         b.ema_scales = ema_scales_.data_ptr();
         b.ema_opacities = ema_opacities_.data_ptr();
@@ -894,8 +884,8 @@ public:
         c10::cuda::CUDAStreamGuard stream_guard(stream);
         const std::vector<std::pair<const char*, Tensor>> buffers = {
             {"means", means_}, {"scales", scales_}, {"rotations", rotations_}, {"opacity", opacities_},
-            {"dc", sh_dc_}, {"rest_rg", sh_rest_rg_}, {"rest_b", sh_rest_b_},
-            {"rest_exp", sh_rest_exp_}, {"geom_mv", geom_mv_}, {"geom_exp", geom_exp_},
+            {"dc", sh_dc_}, {"sh_rest", sh_rest_},
+            {"geom_mv", geom_mv_}, {"geom_exp", geom_exp_},
             {"sh_mv", sh_mv_}, {"sh_exp", sh_exp_}, {"ema_scales", ema_scales_},
             {"ema_opacity", ema_opacities_}, {"grad", d_packed_}, {"grad_opacity", d_opacity_},
             {"grad_abs", d_absgrad_},
@@ -1047,12 +1037,22 @@ public:
         TORCH_CHECK(n >= 0 && n <= moment_stride_, "Moment count outside session capacity");
         if (n == 0) return;
         cudaStream_t st = c10::cuda::getCurrentCUDAStream();
-        const int n_blks = (n + 31) / 32;
+        const int n_blks = sh_block_count(n);
         const int byte_m126 = static_cast<int>(static_cast<uint8_t>(int8_t(-126)));
         check_cu(fast_transfer_geometry_moments(
             reinterpret_cast<uint16_t*>(geom_mv_.data_ptr<int16_t>()), nullptr, n, moment_stride_, st), "clr_gmv");
         check_cu(cudaMemsetAsync(geom_exp_.data_ptr(), byte_m126, size_t(n_blks) * kGeomExpStride * 2, st), "clr_gexp");
-        check_cu(cudaMemset2DAsync(sh_mv_.data_ptr(), size_t(moment_stride_) * 4, 0, size_t(n) * 4, kShPlanes, st), "clr_smv");
+        auto* sh_moments = reinterpret_cast<ShMomentBlock*>(sh_mv_.data_ptr());
+        const int full_blocks = n / kShBlockSize;
+        const int tail = n % kShBlockSize;
+        if (full_blocks > 0) {
+            check_cu(cudaMemsetAsync(sh_moments, 0, size_t(full_blocks) * sizeof(ShMomentBlock), st), "clr_smv");
+        }
+        if (tail > 0) {
+            const size_t pitch = kShBlockSize * sizeof(uint32_t);
+            check_cu(cudaMemset2DAsync(sh_moments + full_blocks, pitch, 0, size_t(tail) * sizeof(uint32_t),
+                                      kShPlanes, st), "clr_smv_tail");
+        }
         check_cu(cudaMemsetAsync(sh_exp_.data_ptr(), byte_m126, size_t(n_blks) * kShExpStride * sh_exp_.element_size(), st), "clr_sexp");
     }
 
@@ -1063,7 +1063,7 @@ public:
         cudaStream_t st = c10::cuda::getCurrentCUDAStream();
         check_cu(fast_zero_moments_rows(
             reinterpret_cast<uint16_t*>(geom_mv_.data_ptr<int16_t>()),
-            reinterpret_cast<uint32_t*>(sh_mv_.data_ptr<int32_t>()),
+            reinterpret_cast<ShMomentBlock*>(sh_mv_.data_ptr()),
             r.data_ptr<int64_t>(), nr, moment_stride_, st), "zero_rows");
     }
 
@@ -1139,17 +1139,15 @@ public:
         // 1. Compact SH rest + Adam moments
         const int next_moment_stride = moment_stride_for(new_n);
         check_cu(fast_rebind_compact_sh_and_moments(
-            reinterpret_cast<const uint16_t*>(sh_rest_rg_.data_ptr<int16_t>()),
-            sh_rest_b_.data_ptr<int8_t>(), sh_rest_exp_.data_ptr<int8_t>(),
+            reinterpret_cast<const ShRestBlock*>(sh_rest_.data_ptr()),
             reinterpret_cast<const uint16_t*>(geom_mv_.data_ptr<int16_t>()),
             reinterpret_cast<const uint16_t*>(geom_exp_.data_ptr<int16_t>()),
-            reinterpret_cast<const uint32_t*>(sh_mv_.data_ptr<int32_t>()),
+            reinterpret_cast<const ShMomentBlock*>(sh_mv_.data_ptr()),
             sh_exp_.data_ptr(),
-            reinterpret_cast<uint16_t*>(sh_rest_rg_tmp_.data_ptr<int16_t>()),
-            sh_rest_b_tmp_.data_ptr<int8_t>(), sh_rest_exp_tmp_.data_ptr<int8_t>(),
+            reinterpret_cast<ShRestBlock*>(sh_rest_tmp_.data_ptr()),
             reinterpret_cast<uint16_t*>(geom_mv_tmp_.data_ptr<int16_t>()),
             reinterpret_cast<uint16_t*>(geom_exp_tmp_.data_ptr<int16_t>()),
-            reinterpret_cast<uint32_t*>(sh_mv_tmp_.data_ptr<int32_t>()),
+            reinterpret_cast<ShMomentBlock*>(sh_mv_tmp_.data_ptr()),
             sh_exp_tmp_.data_ptr(),
             ord_p, rs.data_ptr<int32_t>(), n_keep, new_n, moment_stride_, next_moment_stride, reset_moments, st), "rebind_compact");
 
@@ -1160,7 +1158,7 @@ public:
             om_p, os_p, oo_p,
             means_tmp_.data_ptr<float>(), scales_tmp_.data_ptr<float>(), rotations_tmp_.data_ptr<float>(),
             opacities_tmp_.data_ptr<float>(), sh_dc_tmp_.data_ptr<float>(),
-            ord_p, rs.data_ptr<int32_t>(), n_keep, new_n, cap_, st), "rebind_core");
+            ord_p, rs.data_ptr<int32_t>(), n_keep, new_n, st), "rebind_core");
 
         // 3. Auxiliary densification & frequency stats (single fused kernel!)
         const bool keep_probe_slots = do_freq && keep_unique_probe_sources && probe_slots_.defined()
@@ -1213,9 +1211,7 @@ public:
             std::swap(rotations_, rotations_tmp_);
             std::swap(opacities_, opacities_tmp_);
             std::swap(sh_dc_, sh_dc_tmp_);
-            std::swap(sh_rest_rg_, sh_rest_rg_tmp_);
-            std::swap(sh_rest_b_, sh_rest_b_tmp_);
-            std::swap(sh_rest_exp_, sh_rest_exp_tmp_);
+            std::swap(sh_rest_, sh_rest_tmp_);
             std::swap(geom_mv_, geom_mv_tmp_);
             std::swap(geom_exp_, geom_exp_tmp_);
             std::swap(sh_mv_, sh_mv_tmp_);
@@ -1224,13 +1220,9 @@ public:
             ++model_revision_;
             if (reset_moments) clear_moments(new_n);
         } else {
-            const int n_blks = (new_n + 31) / 32;
-            check_cu(cudaMemcpy2DAsync(sh_rest_rg_.data_ptr(), size_t(moment_stride_) * 2, sh_rest_rg_tmp_.data_ptr(), size_t(moment_stride_) * 2,
-                                       size_t(new_n) * 2, 15, cudaMemcpyDeviceToDevice, st), "cpy_shrg");
-            check_cu(cudaMemcpy2DAsync(sh_rest_b_.data_ptr(), moment_stride_, sh_rest_b_tmp_.data_ptr(), moment_stride_,
-                                       new_n, 15, cudaMemcpyDeviceToDevice, st), "cpy_shb");
-            check_cu(cudaMemcpyAsync(sh_rest_exp_.data_ptr(), sh_rest_exp_tmp_.data_ptr(),
-                                     size_t(n_blks) * sh_rest_exp_.size(1), cudaMemcpyDeviceToDevice, st), "cpy_she");
+            const int n_blks = sh_block_count(new_n);
+            check_cu(cudaMemcpyAsync(sh_rest_.data_ptr(), sh_rest_tmp_.data_ptr(),
+                                     size_t(n_blks) * sizeof(ShRestBlock), cudaMemcpyDeviceToDevice, st), "cpy_sh_rest");
             if (reset_moments) {
                 clear_moments(new_n);
             } else {
@@ -1240,8 +1232,8 @@ public:
                     new_n, moment_stride_, st), "cpy_gmv");
                 check_cu(cudaMemcpyAsync(geom_exp_.data_ptr(), geom_exp_tmp_.data_ptr(),
                                          size_t(n_blks) * kGeomExpStride * 2, cudaMemcpyDeviceToDevice, st), "cpy_gexp");
-                check_cu(cudaMemcpy2DAsync(sh_mv_.data_ptr(), size_t(moment_stride_) * 4, sh_mv_tmp_.data_ptr(), size_t(moment_stride_) * 4,
-                                           size_t(new_n) * 4, kShPlanes, cudaMemcpyDeviceToDevice, st), "cpy_smv");
+                check_cu(cudaMemcpyAsync(sh_mv_.data_ptr(), sh_mv_tmp_.data_ptr(),
+                                         size_t(n_blks) * sizeof(ShMomentBlock), cudaMemcpyDeviceToDevice, st), "cpy_smv");
                 check_cu(cudaMemcpyAsync(sh_exp_.data_ptr(), sh_exp_tmp_.data_ptr(),
                                          size_t(n_blks) * kShExpStride * sh_exp_.element_size(), cudaMemcpyDeviceToDevice, st), "cpy_sexp");
             }
@@ -1249,8 +1241,8 @@ public:
             check_cu(cudaMemcpyAsync(scales_.data_ptr(), scales_tmp_.data_ptr(), size_t(new_n) * 12, cudaMemcpyDeviceToDevice, st), "cpy_s");
             check_cu(cudaMemcpyAsync(rotations_.data_ptr(), rotations_tmp_.data_ptr(), size_t(new_n) * 16, cudaMemcpyDeviceToDevice, st), "cpy_r");
             check_cu(cudaMemcpyAsync(opacities_.data_ptr(), opacities_tmp_.data_ptr(), size_t(new_n) * 4, cudaMemcpyDeviceToDevice, st), "cpy_o");
-            check_cu(cudaMemcpy2DAsync(sh_dc_.data_ptr(), size_t(cap_) * 4, sh_dc_tmp_.data_ptr(), size_t(cap_) * 4,
-                                       size_t(new_n) * 4, 3, cudaMemcpyDeviceToDevice, st), "cpy_dc");
+            check_cu(cudaMemcpyAsync(sh_dc_.data_ptr(), sh_dc_tmp_.data_ptr(), size_t(new_n) * 12,
+                                     cudaMemcpyDeviceToDevice, st), "cpy_dc");
         }
         if (swap_rebind_stats_) {
             if (do_grad) {
@@ -1302,9 +1294,8 @@ public:
         auto out = at::empty({n, 15, 3}, means_.options());
         cudaStream_t st = c10::cuda::getCurrentCUDAStream();
         check_cu(fast_dequantize_sh_rest(
-            reinterpret_cast<const uint16_t*>(sh_rest_rg_.data_ptr<int16_t>()),
-            sh_rest_b_.data_ptr<int8_t>(), sh_rest_exp_.data_ptr<int8_t>(),
-            out.data_ptr<float>(), n, moment_stride_, st), "exp_sh_rest");
+            reinterpret_cast<const ShRestBlock*>(sh_rest_.data_ptr()),
+            out.data_ptr<float>(), n, st), "exp_sh_rest");
         return out;
     }
 
@@ -1562,7 +1553,7 @@ public:
 
     std::vector<Tensor> export_views() const {
         return {
-            means_, scales_, rotations_, opacities_, sh_dc_,
+            means_, scales_, rotations_, opacities_, sh_dc_.transpose(0, 1),
             ema_scales_, ema_opacities_,
             xyz_grad_accum_, xyz_grad_accum_abs_, denom_, ever_visible_, moment_start_,
             accum_view_count_, max_eta_3ch_, eta_high_count_, eta_low_count_,

@@ -18,7 +18,7 @@ def _extension(cc, nvcc=None):
     fast = compiled_path("fast_rgb_kernels", cc, nvcc=nvcc)
     return host_extension(
         "fast_session", cc, (intersections, fwd, bwd, fast, library(nvcc)),
-        ("fast_session_api.h", "../../csrc/px2_common.cuh", "training_workspace.h", "fast_graph_runner_impl.h", "../../csrc/vmm_allocator.h"),
+        ("fast_session_api.h", "sh_blocks.h", "../../csrc/px2_common.cuh", "training_workspace.h", "fast_graph_runner_impl.h", "../../csrc/vmm_allocator.h"),
         defines=(
             "-DLITE_PARITY_COMPRESS_PROJECTED_GRADIENTS",
             "-DLITE_PARITY_LINEAR_STRUCTURE_RESET",

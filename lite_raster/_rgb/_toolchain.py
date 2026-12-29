@@ -25,7 +25,7 @@ _HEADERS = {
         SHARED_CSRC / "quantized_sort.cuh",
         SHARED_CSRC / "radix_agents.cuh",
     ),
-    "eager_frequency": (HERE / "fast_frequency_impl.cuh", HERE / "fast_session_api.h",
+    "eager_frequency": (HERE / "fast_frequency_impl.cuh", HERE / "fast_session_api.h", HERE / "sh_blocks.h",
                         SHARED_CSRC / "px2_common.cuh", SHARED_CSRC / "pinhole.cuh"),
     "rgb_px2_forward": (SHARED_CSRC / "px2_common.cuh",),
     "px2_autograd_forward": (SHARED_CSRC / "px2_common.cuh",),
@@ -35,7 +35,7 @@ _HEADERS = {
     "fast_rgb_kernels": (SHARED_CSRC / "pinhole.cuh", SHARED_CSRC / "tile_intersections.cuh") + (SHARED_CSRC / "planar_adam.cuh", SHARED_CSRC / "grouped_geometry_adam.cuh") + (SHARED_CSRC / "large_splat_walk.cuh", SHARED_CSRC / "px2_common.cuh") + tuple(
         HERE / name for name in (
             "projection_api.h",
-            "fast_session_api.h", "fast_project_impl.cuh", "fast_clear_impl.cuh", "fast_rgb_loss_impl.cuh", "fast_joint_adam_impl.cuh", "fast_frequency_impl.cuh", "fast_workload_impl.cuh", "fast_rebind_impl.cuh",
+            "fast_session_api.h", "sh_blocks.h", "fast_project_impl.cuh", "fast_clear_impl.cuh", "fast_rgb_loss_impl.cuh", "fast_joint_adam_impl.cuh", "fast_frequency_impl.cuh", "fast_workload_impl.cuh", "fast_rebind_impl.cuh",
         )
     ),
 }

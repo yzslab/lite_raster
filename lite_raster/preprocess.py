@@ -67,9 +67,15 @@ class _IndexedSH(torch.autograd.Function):
         px2 = pack is not None and len(pack) == 6 and pack[5] == "px2"
         colors = None if px2 else torch.empty_like(dirs)
         gate = ids.new_empty(dirs.shape[:-1], dtype=torch.uint8)
-        buffers = (dirs, dc.contiguous(), rest.contiguous(), visible, colors, gate, ids)
+        block_sh = adam.prepare_block_sh(rest, ids) if adam is not None else getattr(rest, "_block32_sh", None)
+        buffers = (dirs, dc.contiguous(), rest.contiguous() if block_sh is None else None, visible, colors, gate, ids)
         cameras = len(dirs) if dirs.ndim == 3 else 1
-        if pack is None:
+        if block_sh is not None:
+            code = 0 if pack is None else 3 if px2 else 2 if len(pack) == 6 and pack[5] else 1
+            block_sh.colors(buffers, dirs, degree, pack, code)
+            if pack is not None:
+                torch.autograd.graph.increment_version((visible, pack[3]))
+        elif pack is None:
             _launch("colors_bf16" if rest.dtype == torch.bfloat16 else "colors", dirs, buffers,
                     len(ids), degree, 1 + rest.shape[1], cameras)
         else:

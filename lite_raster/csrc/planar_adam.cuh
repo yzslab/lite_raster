@@ -173,9 +173,7 @@ __device__ __forceinline__ uint16_t pack_rg(int8_t r, int8_t g) {
 // ============================================================================
 // 1. Packed Planar Block-32 int8 SH Rest Codec
 // Layout:
-//   sh_rest_rg:  uint16_t[15, cap]        (lo=int8 r, hi=int8 g -> 64B/warp coalesced!)
-//   sh_rest_b:   int8_t[15, cap]          (32B/warp coalesced!)
-//   sh_rest_exp: ShRestExponent[exp_stride, 16], one record per coefficient in a row group.
+// RGB bytes and one exponent entry per coefficient in each 32-Gaussian block.
 // ============================================================================
 __device__ __forceinline__ int sh_rest_channel_exponent(ShRestExponent exp, int channel) {
 #ifdef LITE_PARITY_SH_REST_RGB_EXPONENTS
@@ -242,17 +240,10 @@ __device__ __forceinline__ float3 decode_sh_rest_coeff(uint16_t rg, int8_t b, Sh
     return make_float3(float(qr) * sr, float(qg) * sg, float(b) * sb);
 }
 
-__device__ __forceinline__ float3 load_sh_rest_coeff_exp(
-    const uint16_t* __restrict__ sh_rg, const int8_t* __restrict__ sh_b,
-    int64_t cap, int k, int idx, ShRestExponent exp) {
-    const int64_t off = int64_t(k) * cap + idx;
-    return decode_sh_rest_coeff(sh_rg[off], sh_b[off], exp);
-}
-
 // Returns new_exp for this coefficient k; caller updates warp-register exponent and stores once!
 __device__ __forceinline__ ShRestExponent store_sh_rest_coeff_warp_reg(
     uint16_t* __restrict__ sh_rg, int8_t* __restrict__ sh_b,
-    int64_t cap, int k, int idx, int n, bool active,
+    int k, int idx, int n, bool active,
     float3 val, uint16_t old_rg, int8_t old_b, ShRestExponent old_exp, uint32_t step) {
     const bool valid = (idx < n);
     const ShRestExponent new_exp = sh_rest_group_exponent(val, valid);
@@ -273,9 +264,8 @@ __device__ __forceinline__ ShRestExponent store_sh_rest_coeff_warp_reg(
     }
 
     if (valid) {
-        const int64_t off = int64_t(k) * cap + idx;
-        if (new_rg != old_rg) sh_rg[off] = new_rg;
-        if (new_b != old_b) sh_b[off] = new_b;
+        if (new_rg != old_rg) *sh_rg = new_rg;
+        if (new_b != old_b) *sh_b = new_b;
     }
     return new_exp;
 }
@@ -380,13 +370,13 @@ __device__ __forceinline__ ShMomentExponent initial_sh_moment_exponents() {
 
 template <bool Preloaded = false>
 __device__ __forceinline__ float3 sh_rgb_adam_step_warp_reg(
-    uint32_t* __restrict__ mv_plane,
+    uint32_t* __restrict__ moment,
     ShMomentExponent old_exp_pair, ShMomentExponent& new_exp_pair,
     int idx, int n, bool active, float3 g,
     float lr, float beta1, float beta2, float inv_root_b2, float eps_raw,
     uint32_t step, uint32_t stream_id, uint32_t preloaded_moment = 0u) {
     const bool valid = (idx < n);
-    const uint32_t old_word = Preloaded ? preloaded_moment : (valid ? mv_plane[idx] : 0u);
+    const uint32_t old_word = Preloaded ? preloaded_moment : (valid ? *moment : 0u);
 #ifdef LITE_PARITY_ADAM_SH_FP8
     const auto m = decode_sh_moments(old_word, old_exp_pair);
     float mr = m.x, mg = m.y, mb = m.z, vr = m.w;
@@ -421,7 +411,7 @@ __device__ __forceinline__ float3 sh_rgb_adam_step_warp_reg(
     if (valid && (active || new_exp_pair != old_exp_pair)) {
         const float uniform = sr_noise(step, uint32_t(idx), stream_id) + 0.5f;
         const uint32_t word = encode_sh_moments(updated, new_exp_pair, uniform);
-        if (word != old_word) mv_plane[idx] = word;
+        if (word != old_word) *moment = word;
     }
 #else
     const float lane_max_m = valid ? fmaxf(fabsf(mr), fmaxf(fabsf(mg), fabsf(mb))) : 0.f;
@@ -442,7 +432,7 @@ __device__ __forceinline__ float3 sh_rgb_adam_step_warp_reg(
             if (v_upd && vr > 0.f && vq == 0u) vq = 1u;
             const uint32_t b3 = static_cast<uint32_t>(vq);
             const uint32_t new_word = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
-            if (new_word != old_word) mv_plane[idx] = new_word;
+            if (new_word != old_word) *moment = new_word;
         }
     }
 #endif

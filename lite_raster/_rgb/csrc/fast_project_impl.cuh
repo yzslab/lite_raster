@@ -99,8 +99,7 @@ void fast_project_and_emit_kernel(SessionBuffers buf, const StepControl* __restr
         const int blk = i >> 5;
         if constexpr (ShDeg > 0) {
             if (lane < 15 && blk < buf.exp_stride) {
-                const auto* exponents = reinterpret_cast<const planar_adam::ShRestExponent*>(buf.sh_rest_exp);
-                s_rexp[warp][lane] = exponents[int64_t(blk) * planar_adam::kShRestExpStride + lane];
+                s_rexp[warp][lane] = sh_rest_exponents(buf.sh_rest[blk])[lane];
             }
             __syncwarp();
         }
@@ -261,10 +260,10 @@ void fast_project_and_emit_kernel(SessionBuffers buf, const StepControl* __restr
                                         q_depth = (q < max_bin) ? q : max_bin;
 
                                         if (!have_dc) {
-                                            const int64_t ss = buf.cap;
-                                            dc_r = kShC0 * buf.sh_dc[0 * ss + i] + 0.5f;
-                                            dc_g = kShC0 * buf.sh_dc[1 * ss + i] + 0.5f;
-                                            dc_b = kShC0 * buf.sh_dc[2 * ss + i] + 0.5f;
+                                            const float* dc = buf.sh_dc + 3 * int64_t(i);
+                                            dc_r = kShC0 * dc[0] + 0.5f;
+                                            dc_g = kShC0 * dc[1] + 0.5f;
+                                            dc_b = kShC0 * dc[2] + 0.5f;
                                             have_dc = true;
                                         }
                                         float r = dc_r, g = dc_g, b_col = dc_b;
@@ -275,7 +274,7 @@ void fast_project_and_emit_kernel(SessionBuffers buf, const StepControl* __restr
                                             const float inv_len = rsqrtf(dx * dx + dy * dy + dz * dz + 1e-12f);
                                             eval_sh_and_accum<ShDeg>(
                                                 dx * inv_len, dy * inv_len, dz * inv_len,
-                                                buf.sh_rest_rg, buf.sh_rest_b, ctrl->moment_stride, i, s_rexp[warp],
+                                                buf.sh_rest[blk], lane, s_rexp[warp],
                                                 r, g, b_col);
                                         }
                                         const uint8_t cbits = (r < 0.f ? 1u : 0u) | (g < 0.f ? 2u : 0u) | (b_col < 0.f ? 4u : 0u);
@@ -473,8 +472,7 @@ void project_one_view(const SessionBuffers& buf, const StepControl* __restrict__
         load_cam_cache(camera, buf, ctrl->cam_idx[view], width, height);
     if constexpr (ShDeg > 0) {
         if (lane < 15 && block < buf.exp_stride) {
-            const auto* records = reinterpret_cast<const planar_adam::ShRestExponent*>(buf.sh_rest_exp);
-            sh_exp[warp][lane] = records[int64_t(block) * planar_adam::kShRestExpStride + lane];
+            sh_exp[warp][lane] = sh_rest_exponents(buf.sh_rest[block])[lane];
         }
     }
     __syncthreads();
@@ -545,16 +543,16 @@ void project_one_view(const SessionBuffers& buf, const StepControl* __restrict__
                                 buf.compact_geometry[gid] = geometry;
                                 const uint32_t bins = 1u << ctrl->depth_bits;
                                 depth = min(bins - 1, uint32_t(__fdividef(z, z + ctrl->extent) * float(bins)));
-                                const int64_t plane = buf.cap;
-                                float red = fmaf(kShC0, buf.sh_dc[row], 0.5f);
-                                float green = fmaf(kShC0, buf.sh_dc[plane + row], 0.5f);
-                                float blue = fmaf(kShC0, buf.sh_dc[2 * plane + row], 0.5f);
+                                const float* dc = buf.sh_dc + 3 * int64_t(row);
+                                float red = fmaf(kShC0, dc[0], 0.5f);
+                                float green = fmaf(kShC0, dc[1], 0.5f);
+                                float blue = fmaf(kShC0, dc[2], 0.5f);
                                 if constexpr (ShDeg > 0) {
                                     const V3 ray = mean - camera.center;
                                     const float inv_length = rsqrtf(glm::dot(ray, ray) + 1e-12f);
                                     eval_sh_and_accum<ShDeg>(
                                         ray.x * inv_length, ray.y * inv_length, ray.z * inv_length,
-                                        buf.sh_rest_rg, buf.sh_rest_b, ctrl->moment_stride, row,
+                                        buf.sh_rest[block], lane,
                                         sh_exp[warp], red, green, blue);
                                 }
                                 const uint8_t clamp = (red < 0.f ? 1u : 0u) | (green < 0.f ? 2u : 0u)

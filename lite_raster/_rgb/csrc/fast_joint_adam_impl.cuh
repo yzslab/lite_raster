@@ -2,7 +2,7 @@
 // 5. Stage 4E ZERO-SPILL (STACK:0!) SINGLE-SH-READ Joint Cov2D + SH + Quantized Adam
 //    - Early zero-grad check BEFORE loading scales/rotations/quat_to_rotmat
 //    - Phase A: Cov2D VJP + scales/rots/opacities/DC commits (geom_exp lanes 3..10 written!)
-//    - Phase B: SINGLE read of sh_rest_rg/b -> updates BOTH g_k AND g_mean (d(color)/d(mean))
+//    - Phase B: SINGLE read of each SH coefficient -> updates BOTH g_k AND g_mean (d(color)/d(mean))
 //      + SH rest Adam + quantized writeback; all B views staged in smem ShViewStage7 (0 reg_sh!)
 //    - Phase C (ShDeg > 0): reloads means + geom_exp[0..2] from L1 and commits means!
 // ============================================================================
@@ -76,7 +76,7 @@ constexpr int adam_min_resident_blocks() {
 }
 
 template <int Degree>
-__device__ __forceinline__ V3 sh_position_gradient(const SessionBuffers& buf, int64_t stride, int row,
+__device__ __forceinline__ V3 sh_position_gradient(const ShRestBlock& block, int lane,
                                                   const planar_adam::ShRestExponent* exponents,
                                                   V3 direction, V3 color_gradient,
                                                   float inv_length) {
@@ -84,8 +84,7 @@ __device__ __forceinline__ V3 sh_position_gradient(const SessionBuffers& buf, in
     constexpr int n_basis = (Degree + 1) * (Degree + 1);
     #pragma unroll
     for (int k = 1; k < n_basis; ++k) {
-        const float3 coeff = planar_adam::load_sh_rest_coeff_exp(
-            buf.sh_rest_rg, buf.sh_rest_b, stride, k - 1, row, exponents[k - 1]);
+        const float3 coeff = read_sh_coefficient(block.coefficients[k - 1], lane, exponents[k - 1]);
         float basis, dx, dy, dz;
         sh_basis_val_and_grad(k, direction.x, direction.y, direction.z, basis, dx, dy, dz);
         const float weight = color_gradient.x * coeff.x + color_gradient.y * coeff.y
@@ -213,7 +212,6 @@ void cov2d_sh_adam_step_kernel(
     if (blockIdx.x >= unsigned(n_blocks)) return;
     const int tid = threadIdx.x;
     const int lane = tid & 31;
-    const int64_t cap = buf.cap;
     const int64_t stride = ctrl->moment_stride;
     auto* sh_exp = static_cast<planar_adam::ShMomentExponent*>(buf.sh_exp);
 
@@ -255,6 +253,7 @@ void cov2d_sh_adam_step_kernel(
 
         const int blk = i >> 5;
         const int wbase = base + (tid & ~31);
+        auto& moment_block = buf.sh_mv[blk];
 
 
         V3 g_mean(0.f);
@@ -493,24 +492,25 @@ void cov2d_sh_adam_step_kernel(
                 }
                 if (lane == 11) planar_adam::prefetch_l2(buf.geom_exp + int64_t(blk) * planar_adam::kGeomExpStride);
                 if (lane == 12) planar_adam::prefetch_l2(sh_exp + int64_t(blk) * planar_adam::kShExpStride);
-                if (lane == 13) {
-                    const auto* exponents = reinterpret_cast<const planar_adam::ShRestExponent*>(buf.sh_rest_exp);
-                    planar_adam::prefetch_l2(exponents + int64_t(blk) * planar_adam::kShRestExpStride);
-                }
                 if constexpr (GroupCommitLoads) {
                     // The plane-zero moment prefetch does not read the DC parameters.
                     if (lane >= 14 && lane < 17)
-                        planar_adam::prefetch_l2(buf.sh_dc + int64_t(lane - 14) * cap + wbase);
+                        planar_adam::prefetch_l2(buf.sh_dc + 3 * int64_t(wbase) + (lane - 14) * 32);
                 }
                 if constexpr (ShDeg > 0) {
                     constexpr int n_rest_p = (ShDeg + 1) * (ShDeg + 1) - 1;
-                    if (lane <= n_rest_p) planar_adam::prefetch_l2(buf.sh_mv + int64_t(lane) * stride + wbase);
-                    if (lane < n_rest_p) {
-                        planar_adam::prefetch_l2(buf.sh_rest_rg + int64_t(lane) * stride + wbase);
-                        planar_adam::prefetch_l2(buf.sh_rest_b + int64_t(lane) * stride + wbase);
-                    }
+                    const auto& rest_block = buf.sh_rest[blk];
+                    constexpr int kCacheLineBytes = 128;
+                    constexpr int coefficient_lines =
+                        (n_rest_p * sizeof(ShRestCoefficient) + kCacheLineBytes - 1) / kCacheLineBytes;
+                    const auto* bytes = reinterpret_cast<const uint8_t*>(&rest_block);
+                    if (lane < coefficient_lines)
+                        planar_adam::prefetch_l2(bytes + lane * kCacheLineBytes);
+                    if constexpr (ShDeg < 3)
+                        if (lane == coefficient_lines) planar_adam::prefetch_l2(sh_rest_exponents(rest_block));
+                    if (lane <= n_rest_p) planar_adam::prefetch_l2(moment_block.coefficients[lane]);
                 } else if (lane == 0) {
-                    planar_adam::prefetch_l2(buf.sh_mv + wbase);
+                    planar_adam::prefetch_l2(moment_block.coefficients[0]);
                 }
             }
 
@@ -673,16 +673,17 @@ void cov2d_sh_adam_step_kernel(
                     const auto dc_ep_old = sh_exp[int64_t(blk) * planar_adam::kShExpStride + 0];
                     auto dc_ep_new = dc_ep_old;
                     const float3 d_dc = planar_adam::sh_rgb_adam_step_warp_reg(
-                        buf.sh_mv + 0 * stride, dc_ep_old, dc_ep_new,
+                        moment_block.coefficients[0] + lane, dc_ep_old, dc_ep_new,
                         i, n, any_nz, g_dc,
                         ctrl->lr_dc, b1, b2, inv_r2, eps_raw, step_key, 16u);
                     if (lane == 0 && dc_ep_new != dc_ep_old) {
                         sh_exp[int64_t(blk) * planar_adam::kShExpStride + 0] = dc_ep_new;
                     }
                     if (any_nz) {
-                        if (d_dc.x != 0.f) buf.sh_dc[0 * cap + i] += d_dc.x;
-                        if (d_dc.y != 0.f) buf.sh_dc[1 * cap + i] += d_dc.y;
-                        if (d_dc.z != 0.f) buf.sh_dc[2 * cap + i] += d_dc.z;
+                        float* dc = buf.sh_dc + 3 * int64_t(i);
+                        if (d_dc.x != 0.f) dc[0] += d_dc.x;
+                        if (d_dc.y != 0.f) dc[1] += d_dc.y;
+                        if (d_dc.z != 0.f) dc[2] += d_dc.z;
                     }
                 }
             }
@@ -741,8 +742,8 @@ void cov2d_sh_adam_step_kernel(
 
         // Use the staged old directions to finish the mean update before SH writes.
         if constexpr (ShDeg > 0) {
-            auto* exponents = reinterpret_cast<planar_adam::ShRestExponent*>(buf.sh_rest_exp)
-                            + int64_t(blk) * planar_adam::kShRestExpStride;
+            auto& rest_block = buf.sh_rest[blk];
+            auto* exponents = sh_rest_exponents(rest_block);
             if constexpr (PositionBeforeShUpdate) {
                 #pragma unroll 1
                 for (int cam = 0; cam < B; ++cam) {
@@ -751,7 +752,7 @@ void cov2d_sh_adam_step_kernel(
                     const float2 xy = __half22float2(view.direction_xy);
                     const float2 z_length = __half22float2(view.direction_z_and_inverse_length);
                     g_mean += sh_position_gradient<ShDeg>(
-                        buf, stride, i, exponents, V3(xy.x, xy.y, z_length.x),
+                        rest_block, lane, exponents, V3(xy.x, xy.y, z_length.x),
                         V3(view.color.x, view.color.y, view.color.z), z_length.y);
                 }
                 if constexpr (kInterleavedGeometryMoments)
@@ -772,20 +773,20 @@ void cov2d_sh_adam_step_kernel(
                 float3 direction_gradients[B]{};
 
 
-                const auto load_sh_rest = [&](int64_t offset, uint16_t &rg, uint16_t &blue) {
-                    asm volatile("ld.global.ca.u16 %0, [%1];" : "=h"(rg) : "l"(buf.sh_rest_rg + offset) : "memory");
-                    asm volatile("ld.global.ca.u8 %0, [%1];" : "=h"(blue) : "l"(buf.sh_rest_b + offset) : "memory");
+                const auto load_sh_rest = [&](int coefficient, uint16_t& rg, uint16_t& blue) {
+                    const auto& row = rest_block.coefficients[coefficient];
+                    asm volatile("ld.global.ca.u16 %0, [%1];" : "=h"(rg) : "l"(row.rg + lane) : "memory");
+                    asm volatile("ld.global.ca.u8 %0, [%1];" : "=h"(blue) : "l"(row.blue + lane) : "memory");
                 };
                 uint16_t next_rg = 0u, next_blue = 0u;
-                if (valid) load_sh_rest(i, next_rg, next_blue);
+                if (valid) load_sh_rest(0, next_rg, next_blue);
                 const auto update_coefficient = [&](int k) {
                     const int rk = k - 1;
 #ifndef LITE_PARITY_ADAM_WARP_SH_PREFETCH_ONLY
                     // The legacy path repeats part of the warp prefetch inside the coefficient loop.
                     if (k + 1 < n_basis) {
-                        if (lane == 0) planar_adam::prefetch_l2(buf.sh_rest_rg + int64_t(k) * stride + wbase);
-                        else if (lane == 1) planar_adam::prefetch_l2(buf.sh_rest_b + int64_t(k) * stride + wbase);
-                        else if (lane == 2) planar_adam::prefetch_l2(buf.sh_mv + int64_t(k + 1) * stride + wbase);
+                        if (lane == 0) planar_adam::prefetch_l2(&rest_block.coefficients[k]);
+                        else if (lane == 1) planar_adam::prefetch_l2(moment_block.coefficients[k + 1]);
                     }
 #endif
                     const auto old_re = static_cast<planar_adam::ShRestExponent>(
@@ -793,13 +794,13 @@ void cov2d_sh_adam_step_kernel(
                     const uint16_t org = next_rg;
                     const int8_t ob = static_cast<int8_t>(next_blue);
                     if (valid && k + 1 < n_basis)
-                        load_sh_rest(int64_t(k) * stride + i, next_rg, next_blue);
-                    uint32_t* const moments = buf.sh_mv + int64_t(k) * stride;
+                        load_sh_rest(k, next_rg, next_blue);
+                    uint32_t* const moment = moment_block.coefficients[k] + lane;
                     uint32_t old_moment = 0u;
                     if constexpr (EarlyShMoment) {
                         if (valid)
                             asm volatile("ld.global.ca.u32 %0, [%1];"
-                                         : "=r"(old_moment) : "l"(moments + i) : "memory");
+                                         : "=r"(old_moment) : "l"(moment) : "memory");
                     }
                     float3 val = planar_adam::decode_sh_rest_coeff(org, ob, old_re);
 
@@ -837,7 +838,7 @@ void cov2d_sh_adam_step_kernel(
                         __shfl_sync(0xffffffffu, static_cast<uint32_t>(sh_exp_old), k));
                     auto new_ep = old_ep;
                     const float3 dk = planar_adam::sh_rgb_adam_step_warp_reg<EarlyShMoment>(
-                        moments, old_ep, new_ep,
+                        moment, old_ep, new_ep,
                         i, n, sh_act, g_k,
                         ctrl->lr_rest, b1, b2, inv_r2, eps_raw, step_key, uint32_t(16 + k), old_moment);
                     if (lane == k) sh_exp_new = new_ep;
@@ -847,8 +848,9 @@ void cov2d_sh_adam_step_kernel(
                         val.y += dk.y;
                         val.z += dk.z;
                     }
+                    auto& coefficient = rest_block.coefficients[rk];
                     const auto new_re = planar_adam::store_sh_rest_coeff_warp_reg(
-                        buf.sh_rest_rg, buf.sh_rest_b, stride, rk, i, n, sh_act,
+                        coefficient.rg + lane, coefficient.blue + lane, rk, i, n, sh_act,
                         val, org, ob, old_re, step_key);
                     if (lane == rk) rexp_new = new_re;
                 };

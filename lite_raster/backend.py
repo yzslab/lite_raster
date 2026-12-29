@@ -99,6 +99,10 @@ def library(source, cc, channels=0, flags=0, variant=(), *, tile=DEFAULT_TILE, f
                                   ct.c_float, ct.c_float, ct.c_bool, P]
     elif source == "depth_normal":
         lib.launch_depth_normal.argtypes = [P, P, P, ct.c_int, ct.c_int, P, ct.c_int, P]
+    elif source == "sh_block32":
+        lib.sh32_convert.argtypes = [P] * 5 + [ct.c_int] * 2 + [ct.c_uint32] + [ct.c_bool] * 3 + [P]
+        lib.sh32_colors.argtypes = [ct.POINTER(P), P] + [ct.c_int] * 5 + [P]
+        lib.sh32_step.argtypes = [ct.POINTER(P), P, P, ct.POINTER(AdamGroup)] + [ct.c_int] * 5 + [ct.c_bool, P]
     elif source == "planar_adam_ops":
         lib.planar_adam_update.argtypes = [P] * 6 + [ct.c_int] * 3 + [ct.c_float] * 5 + [ct.c_uint32, ct.c_bool, P]
         lib.planar_adam_update_aligned.argtypes = [P] * 5 + [ct.c_int] * 4 + [ct.c_float] * 5 + [ct.c_uint32, ct.c_bool, P]

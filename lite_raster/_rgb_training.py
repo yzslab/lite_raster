@@ -8,7 +8,7 @@ from ._tile import DEFAULT_TILE, tile_defines
 
 
 @functools.lru_cache(None)
-def extension(cc, tile=DEFAULT_TILE, forward_strips=1):
+def extension(cc, tile=DEFAULT_TILE, forward_strips=1, *, block32_sh=False):
     libraries = (
         compiled_path("cluster_preprocess", cc),
         compiled_path("bucket_rgb", cc, 3, 0, (128, True, False, .99, "half2_conic"),
@@ -19,5 +19,8 @@ def extension(cc, tile=DEFAULT_TILE, forward_strips=1):
     defines = tile_defines(tile) if tile != DEFAULT_TILE else ()
     if forward_strips == 4:
         defines += ("-DBUCKET_FORWARD_STRIPS=4",)
-    return host_extension("rgb_training", cc, libraries, ("bucket_api.cuh", "raster_args.cuh", "projection_api.h"),
-                          defines)
+    headers = ("bucket_api.cuh", "raster_args.cuh", "projection_api.h")
+    if block32_sh:
+        return host_extension("rgb_training_sh32", cc, (*libraries, compiled_path("sh_block32", cc)),
+                              (*headers, "rgb_training.cpp"), defines)
+    return host_extension("rgb_training", cc, libraries, headers, defines)

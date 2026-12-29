@@ -25,6 +25,8 @@ CHUNK_BLEND_WEIGHT = 1 << 12
 _LOCK_WAIT_SECONDS = 60
 # Local includes that affect each translation unit. Some .cu files are included as headers.
 _INCLUDES = {
+    "sh_block32": ("sh_color.cu", "sh_direction.cuh", "adam.cuh", "rounding.cuh",
+                   "projection_api.h", "bucket_packed.cuh", "px2_common.cuh"),
     "planar_adam_ops": ("planar_adam.cuh", "rounding.cuh"),
     "handhold_geometry_loss": (),
     "visibility_weights": (),

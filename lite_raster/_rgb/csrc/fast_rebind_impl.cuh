@@ -3,14 +3,13 @@
 // ============================================================================
 __global__ __launch_bounds__(128)
 void quantize_sh_rest_init_kernel(const float* __restrict__ src_n45,
-                                  uint16_t* __restrict__ dst_rg, int8_t* __restrict__ dst_b,
-                                  int8_t* __restrict__ dst_exp, int n, int cap) {
+                                  ShRestBlock* __restrict__ dst, int n) {
     const int i = blockIdx.x * 128 + threadIdx.x;
     const int n_aligned = (n + 31) & ~31;
     if (i >= n_aligned) return;
     const bool valid = (i < n);
     const int lane = i & 31;
-    const int blk = i >> 5;
+    auto& block = dst[i >> 5];
     auto exp_lane = planar_adam::kEmptyShRestExponent;
 
     for (int k = 0; k < 15; ++k) {
@@ -22,29 +21,25 @@ void quantize_sh_rest_init_kernel(const float* __restrict__ src_n45,
         const float3 value = make_float3(vr, vg, vb);
         const auto exp = planar_adam::sh_rest_group_exponent(value, valid);
         if (lane == k) exp_lane = exp;
-        if (valid) {
-            const int64_t off = int64_t(k) * cap + i;
-            const char3 encoded = planar_adam::quantize_sh_rest_components(value, exp, make_float3(0.f, 0.f, 0.f));
-            dst_rg[off] = planar_adam::pack_rg(encoded.x, encoded.y);
-            dst_b[off] = encoded.z;
-        }
+        const char3 encoded = valid
+            ? planar_adam::quantize_sh_rest_components(value, exp, make_float3(0.f, 0.f, 0.f))
+            : make_char3(0, 0, 0);
+        block.coefficients[k].rg[lane] = planar_adam::pack_rg(encoded.x, encoded.y);
+        block.coefficients[k].blue[lane] = encoded.z;
     }
-    auto* words = reinterpret_cast<planar_adam::ShRestExponent*>(dst_exp);
-    if (lane < 15) words[int64_t(blk) * planar_adam::kShRestExpStride + lane] = exp_lane;
+    if (lane < kShRestCoefficients) sh_rest_exponents(block)[lane] = exp_lane;
 }
 
 __global__ __launch_bounds__(128)
-void dequantize_sh_rest_kernel(const uint16_t* __restrict__ src_rg, const int8_t* __restrict__ src_b,
-                               const int8_t* __restrict__ src_exp, float* __restrict__ dst_n45,
-                               int n, int cap) {
+void dequantize_sh_rest_kernel(const ShRestBlock* __restrict__ src, float* __restrict__ dst_n45, int n) {
     const int i = blockIdx.x * 128 + threadIdx.x;
     if (i >= n) return;
-    const int blk = i >> 5;
+    const auto& block = src[i >> 5];
+    const auto* exponents = sh_rest_exponents(block);
+    const int lane = i & 31;
     float* row = dst_n45 + int64_t(i) * 45;
-    const auto* words = reinterpret_cast<const planar_adam::ShRestExponent*>(src_exp);
-    for (int k = 0; k < 15; ++k) {
-        const auto exp = words[int64_t(blk) * planar_adam::kShRestExpStride + k];
-        const float3 c = planar_adam::load_sh_rest_coeff_exp(src_rg, src_b, cap, k, i, exp);
+    for (int k = 0; k < kShRestCoefficients; ++k) {
+        const float3 c = read_sh_coefficient(block.coefficients[k], lane, exponents[k]);
         row[k * 3 + 0] = c.x;
         row[k * 3 + 1] = c.y;
         row[k * 3 + 2] = c.z;
@@ -65,7 +60,7 @@ void decode_opacity_variance_kernel(const uint16_t* __restrict__ geom_mv,
 }
 
 __global__ __launch_bounds__(128)
-void zero_moments_rows_kernel(uint16_t* __restrict__ geom_mv, uint32_t* __restrict__ sh_mv,
+void zero_moments_rows_kernel(uint16_t* __restrict__ geom_mv, ShMomentBlock* __restrict__ sh_mv,
                               const int64_t* __restrict__ rows, int n_rows, int cap) {
     const int idx = blockIdx.x * 128 + threadIdx.x;
     if (idx >= n_rows) return;
@@ -74,7 +69,7 @@ void zero_moments_rows_kernel(uint16_t* __restrict__ geom_mv, uint32_t* __restri
     #pragma unroll
     for (int ch = 0; ch < kGeomChannels; ++ch) geom_mv[geometry_moment_offset(ch, r, cap)] = 0u;
     #pragma unroll
-    for (int p = 0; p < kShPlanes; ++p) sh_mv[int64_t(p) * cap + r] = 0u;
+    for (int p = 0; p < kShPlanes; ++p) sh_mv[r >> 5].coefficients[p][r & 31] = 0u;
 }
 
 __device__ __forceinline__ uint32_t float_to_ordered_u32(float f) {
@@ -207,12 +202,12 @@ void encode_morton63_rebind_kernel(const float* __restrict__ src_means, const fl
 template <bool ResetMoments>
 __global__ __launch_bounds__(128)
 void rebind_compact_warp_kernel(
-    const uint16_t* __restrict__ src_sh_rg, const int8_t* __restrict__ src_sh_b, const int8_t* __restrict__ src_sh_exp,
+    const ShRestBlock* __restrict__ src_sh_rest,
     const uint16_t* __restrict__ src_geom_mv, const uint16_t* __restrict__ src_geom_exp,
-    const uint32_t* __restrict__ src_sh_mv, const planar_adam::ShMomentExponent* __restrict__ src_sh_exp_m,
-    uint16_t* __restrict__ dst_sh_rg, int8_t* __restrict__ dst_sh_b, int8_t* __restrict__ dst_sh_exp,
+    const ShMomentBlock* __restrict__ src_sh_mv, const planar_adam::ShMomentExponent* __restrict__ src_sh_exp_m,
+    ShRestBlock* __restrict__ dst_sh_rest,
     uint16_t* __restrict__ dst_geom_mv, uint16_t* __restrict__ dst_geom_exp,
-    uint32_t* __restrict__ dst_sh_mv, planar_adam::ShMomentExponent* __restrict__ dst_sh_exp_m,
+    ShMomentBlock* __restrict__ dst_sh_mv, planar_adam::ShMomentExponent* __restrict__ dst_sh_exp_m,
     const int32_t* __restrict__ order, const int32_t* __restrict__ raw_src,
     int n_keep, int new_n, int source_stride, int target_stride) {
     const int n_aligned = (new_n + 31) & ~31;
@@ -226,26 +221,25 @@ void rebind_compact_warp_kernel(
         const int dst_blk = i >> 5;
         const int src_blk = s >> 5;
 
-        const auto* src_words = reinterpret_cast<const planar_adam::ShRestExponent*>(src_sh_exp);
-        auto* dst_words = reinterpret_cast<planar_adam::ShRestExponent*>(dst_sh_exp);
+        const auto& source = src_sh_rest[src_blk];
+        auto& target = dst_sh_rest[dst_blk];
+        const auto* src_exponents = sh_rest_exponents(source);
+        const int src_lane = s & 31;
         auto rexp_lane = planar_adam::kEmptyShRestExponent;
         #pragma unroll 1
-        for (int k = 0; k < 15; ++k) {
-            float3 c = make_float3(0.f, 0.f, 0.f);
-            if (valid) {
-                const auto se = src_words[int64_t(src_blk) * planar_adam::kShRestExpStride + k];
-                c = planar_adam::load_sh_rest_coeff_exp(src_sh_rg, src_sh_b, source_stride, k, s, se);
-            }
+        for (int k = 0; k < kShRestCoefficients; ++k) {
+            const float3 c = valid
+                ? read_sh_coefficient(source.coefficients[k], src_lane, src_exponents[k])
+                : make_float3(0.f, 0.f, 0.f);
             const auto exp = planar_adam::sh_rest_group_exponent(c, valid);
             if (lane == k) rexp_lane = exp;
-            if (valid) {
-                const int64_t off = int64_t(k) * target_stride + i;
-                const char3 encoded = planar_adam::quantize_sh_rest_components(c, exp, make_float3(0.f, 0.f, 0.f));
-                dst_sh_rg[off] = planar_adam::pack_rg(encoded.x, encoded.y);
-                dst_sh_b[off] = encoded.z;
-            }
+            const char3 encoded = valid
+                ? planar_adam::quantize_sh_rest_components(c, exp, make_float3(0.f, 0.f, 0.f))
+                : make_char3(0, 0, 0);
+            target.coefficients[k].rg[lane] = planar_adam::pack_rg(encoded.x, encoded.y);
+            target.coefficients[k].blue[lane] = encoded.z;
         }
-        if (lane < 15) dst_words[int64_t(dst_blk) * planar_adam::kShRestExpStride + lane] = rexp_lane;
+        if (lane < kShRestCoefficients) sh_rest_exponents(target)[lane] = rexp_lane;
 
         if constexpr (!ResetMoments) {
             uint16_t gexp_lane = planar_adam::pack_exp_pair(int8_t(-126), int8_t(-126));
@@ -277,7 +271,7 @@ void rebind_compact_warp_kernel(
             for (int p = 0; p < kShPlanes; ++p) {
                 float mr = 0.f, mg = 0.f, mb = 0.f, vr = 0.f;
                 if (!is_child) {
-                    const uint32_t w = src_sh_mv[int64_t(p) * source_stride + s];
+                    const uint32_t w = src_sh_mv[src_blk].coefficients[p][src_lane];
                     const uint16_t ep = src_sh_exp_m[int64_t(src_blk) * planar_adam::kShExpStride + p];
                     const float scm = planar_adam::pow2_fast(int(static_cast<int8_t>(ep & 0xffu)) - 7);
                     const float scv = planar_adam::pow2_fast(int(static_cast<int8_t>((ep >> 8) & 0xffu)) - 8);
@@ -297,7 +291,9 @@ void rebind_compact_warp_kernel(
                     const uint32_t b1 = static_cast<uint8_t>(planar_adam::quantize_i8_sr(mg, inv_m, 0.f));
                     const uint32_t b2 = static_cast<uint8_t>(planar_adam::quantize_i8_sr(mb, inv_m, 0.f));
                     const uint32_t b3 = planar_adam::quantize_u8_sr(vr, inv_v, 0.f);
-                    dst_sh_mv[int64_t(p) * target_stride + i] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+                    dst_sh_mv[dst_blk].coefficients[p][lane] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+                } else {
+                    dst_sh_mv[dst_blk].coefficients[p][lane] = 0u;
                 }
             }
             if (lane < kShPlanes) dst_sh_exp_m[int64_t(dst_blk) * planar_adam::kShExpStride + lane] = sexp_lane;
@@ -313,7 +309,7 @@ void rebind_core_params_kernel(
     float* __restrict__ dst_means, float* __restrict__ dst_scales,
     float* __restrict__ dst_rots, float* __restrict__ dst_ops, float* __restrict__ dst_dc,
     const int32_t* __restrict__ order, const int32_t* __restrict__ raw_src,
-    int n_keep, int new_n, int cap) {
+    int n_keep, int new_n) {
     for (int i = blockIdx.x * 256 + threadIdx.x; i < new_n; i += gridDim.x * 256) {
         const int idx = order ? order[i] : i;
         const int s = raw_src[idx];
@@ -330,9 +326,11 @@ void rebind_core_params_kernel(
         dst_scales[int64_t(i) * 3 + 2] = ps[2];
         reinterpret_cast<float4*>(dst_rots)[i] = reinterpret_cast<const float4*>(src_rots)[s];
         dst_ops[i] = (is_child && ov_ops) ? ov_ops[ci] : src_ops[s];
-        dst_dc[0 * int64_t(cap) + i] = src_dc[0 * int64_t(cap) + s];
-        dst_dc[1 * int64_t(cap) + i] = src_dc[1 * int64_t(cap) + s];
-        dst_dc[2 * int64_t(cap) + i] = src_dc[2 * int64_t(cap) + s];
+        const float* source_dc = src_dc + 3 * int64_t(s);
+        float* target_dc = dst_dc + 3 * int64_t(i);
+        target_dc[0] = source_dc[0];
+        target_dc[1] = source_dc[1];
+        target_dc[2] = source_dc[2];
     }
 }
 
@@ -486,7 +484,7 @@ void axis_densify_kernel(SessionBuffers buf, int n, int step,
                 #pragma unroll
                 for (int ch = 0; ch < kGeomChannels; ++ch) buf.geom_mv[geometry_moment_offset(ch, i, stride)] = 0u;
                 #pragma unroll
-                for (int p = 0; p < kShPlanes; ++p) buf.sh_mv[int64_t(p) * stride + i] = 0u;
+                for (int p = 0; p < kShPlanes; ++p) buf.sh_mv[i >> 5].coefficients[p][lane] = 0u;
                 buf.moment_start[i] = step;
                 buf.ever_visible[i] = 0u;
                 if (InlineProbeClear && clear_probes) {

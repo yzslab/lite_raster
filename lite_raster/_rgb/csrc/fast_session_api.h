@@ -1,19 +1,19 @@
 #pragma once
 // Shared C++ / CUDA interfaces for lite_raster's native C++ FastRgbSession (Stage 4).
-// Unified Step 1-999 planar block-32 int8 SH + warp-32 grouped-exp quantized Adam moments,
+// Unified Step 1-999 block-32 int8 SH + warp-32 grouped-exp quantized Adam moments,
 // 32-byte packed ProjectedGradRecord, grid-stride CUDA Graphs, and GPU Morton rebind.
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
 #include "../../csrc/px2_common.cuh"
+#include "sh_blocks.h"
 
 namespace lite_raster {
 namespace fast {
 
 constexpr int kMaxViews = 4;
 constexpr int kGeomChannels = 11;  // 0..2: means, 3..5: scales, 6..9: rotations, 10: opacity
-constexpr int kShPlanes = 16;      // 0: DC, 1..15: SH rest coefficients k=0..14
 constexpr int kWorkloadWords = 4 + kMaxViews;
 constexpr int kInterleavedProjectionThreads = 64;
 
@@ -84,15 +84,13 @@ struct SessionBuffers {
     float* scales;        // [cap, 3]
     float* rotations;     // [cap, 4]
     float* opacities;     // [cap]
-    float* sh_dc;         // [3, cap] planar FP32
-    uint16_t* sh_rest_rg; // [15, cap] packed (int8 r, int8 g) -> 64B/warp coalesced!
-    int8_t* sh_rest_b;    // [15, cap] int8 b -> 32B/warp coalesced!
-    int8_t* sh_rest_exp;  // Raw block-major storage for shared exponent records.
+    float* sh_dc;         // [cap, 3] FP32
+    ShRestBlock* sh_rest; // [cap / 32] packed RGB coefficients and shared exponents.
 
     // Stage 4B warp-coalesced grouped-exponent quantized Adam moments
     uint16_t* geom_mv;    // Quantized m and root-v words, organized by plane or interleaved group.
     uint16_t* geom_exp;   // [exp_stride, 12] block-major (lo=exp_m, hi=exp_v -> 1 warp load!)
-    uint32_t* sh_mv;      // [16, cap] ([int8 mr, mg, mb, uint8 rms_rgb]; 0=DC, 1..15=rest)
+    ShMomentBlock* sh_mv; // [cap / 32] ([int8 mr, mg, mb, uint8 rms_rgb] per value)
     void* sh_exp;     // [exp_stride, 16] block-major (lo=exp_m, hi=exp_v -> 1 warp load!)
 
     // EMA residuals
@@ -214,17 +212,16 @@ int fast_publish_mapped(const lite_raster::fast::SessionBuffers* buf,
 
 // Stage 4B SH & quantized moment encode/decode + GPU rebind, CUB Morton & warmup helpers
 int fast_warmup_kernels();
-int fast_sh_rest_exponent_group_bytes();
 int fast_sh_moment_exponent_bytes();
 int fast_transfer_geometry_moments(uint16_t* target, const uint16_t* source, int rows,
                                    int stride, cudaStream_t stream);
-int fast_quantize_sh_rest_init(const float* src_n15x3, uint16_t* dst_rg, int8_t* dst_b, int8_t* dst_exp,
-                               int n, int cap, cudaStream_t stream);
-int fast_dequantize_sh_rest(const uint16_t* src_rg, const int8_t* src_b, const int8_t* src_exp,
-                            float* dst_n15x3, int n, int cap, cudaStream_t stream);
+int fast_quantize_sh_rest_init(const float* src_n15x3, lite_raster::fast::ShRestBlock* dst,
+                               int n, cudaStream_t stream);
+int fast_dequantize_sh_rest(const lite_raster::fast::ShRestBlock* src,
+                            float* dst_n15x3, int n, cudaStream_t stream);
 int fast_decode_opacity_variance(const uint16_t* geom_mv, const uint16_t* geom_exp,
                                  float* dst_var, int n, int cap, cudaStream_t stream);
-int fast_zero_moments_rows(uint16_t* geom_mv, uint32_t* sh_mv,
+int fast_zero_moments_rows(uint16_t* geom_mv, lite_raster::fast::ShMomentBlock* sh_mv,
                            const int64_t* rows, int n_rows, int cap, cudaStream_t stream);
 int fast_morton_sort_indices(const float* means, int n, void* temp, size_t* temp_bytes,
                              uint64_t* keys_a, uint64_t* keys_b, int32_t* idx_a, int32_t* idx_b,
@@ -235,12 +232,12 @@ int fast_morton_sort_rebind(const float* src_means, const float* ov_means,
                             uint64_t* keys_a, uint64_t* keys_b, int32_t* idx_a, int32_t* idx_b,
                             cudaStream_t stream);
 int fast_rebind_compact_sh_and_moments(
-    const uint16_t* src_sh_rg, const int8_t* src_sh_b, const int8_t* src_sh_exp,
+    const lite_raster::fast::ShRestBlock* src_sh_rest,
     const uint16_t* src_geom_mv, const uint16_t* src_geom_exp,
-    const uint32_t* src_sh_mv, const void* src_sh_exp_m,
-    uint16_t* dst_sh_rg, int8_t* dst_sh_b, int8_t* dst_sh_exp,
+    const lite_raster::fast::ShMomentBlock* src_sh_mv, const void* src_sh_exp_m,
+    lite_raster::fast::ShRestBlock* dst_sh_rest,
     uint16_t* dst_geom_mv, uint16_t* dst_geom_exp,
-    uint32_t* dst_sh_mv, void* dst_sh_exp_m,
+    lite_raster::fast::ShMomentBlock* dst_sh_mv, void* dst_sh_exp_m,
     const int32_t* order, const int32_t* raw_src,
     int n_keep, int new_n, int source_stride, int target_stride, bool reset_moments, cudaStream_t stream);
 int fast_rebind_core_params(
@@ -250,7 +247,7 @@ int fast_rebind_core_params(
     float* dst_means, float* dst_scales, float* dst_rots,
     float* dst_ops, float* dst_dc,
     const int32_t* order, const int32_t* raw_src,
-    int n_keep, int new_n, int cap, cudaStream_t stream);
+    int n_keep, int new_n, cudaStream_t stream);
 int fast_rebind_aux_stats(
     const float* s_grad, const float* s_abs, const int32_t* s_denom,
     const uint8_t* s_evis, const int32_t* s_ms,

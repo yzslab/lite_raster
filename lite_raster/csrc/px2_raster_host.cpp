@@ -120,7 +120,8 @@ std::vector<Tensor> adjoint(const Tensor& xy, const Tensor& conics, const Tensor
                             const std::optional<Tensor>& bg, const Tensor& ids, const std::vector<Tensor>& saved,
                             const std::optional<Tensor>& rgb, const std::optional<Tensor>& alpha, bool absgrad,
                             bool moments, bool background_gradient, double frequency_threshold = -1.,
-                            const std::optional<Tensor>& rgb_packed = {}, const std::optional<Tensor>& rgb_inverse = {}) {
+                            const std::optional<Tensor>& rgb_packed = {}, const std::optional<Tensor>& rgb_inverse = {},
+                            const std::optional<Tensor>& private_gradients = {}) {
     c10::cuda::CUDAGuard guard(xy.device());
     auto stream = c10::cuda::getCurrentCUDAStream();
     const auto& image = saved.at(Image);
@@ -146,11 +147,23 @@ std::vector<Tensor> adjoint(const Tensor& xy, const Tensor& conics, const Tensor
                 rgb_packed->sizes()==at::IntArrayRef({a.cameras,3,px2_rows(height),width,2})),
                 "Unexpected packed PX2 RGB adjoint");
     const int64_t rows=int64_t(a.cameras)*a.n_per_cam;
-    auto storage=at::zeros({9*rows},xy.options());
-    Tensor dxy=storage.narrow(0,0,2*rows).view(xy.sizes());
-    Tensor dc=storage.narrow(0,2*rows,3*rows).view(conics.sizes());
-    Tensor dop=storage.narrow(0,5*rows,rows).view(opacity.sizes());
-    Tensor dcolor=storage.narrow(0,6*rows,3*rows).view({a.cameras,a.n_per_cam,3});
+    Tensor storage, dxy;
+    int64_t private_start=0;
+    if (private_gradients) {
+        TORCH_CHECK(private_gradients->is_contiguous() && private_gradients->numel()==7*rows &&
+                    private_gradients->scalar_type()==at::kFloat && private_gradients->device()==xy.device(),
+                    "Unexpected PX2 private gradient workspace");
+        // XY is observable by density hooks and must never alias reused storage.
+        dxy=at::zeros_like(xy);
+        storage=*private_gradients;
+    } else {
+        storage=at::zeros({9*rows},xy.options());
+        dxy=storage.narrow(0,0,2*rows).view(xy.sizes());
+        private_start=2*rows;
+    }
+    Tensor dc=storage.narrow(0,private_start,3*rows).view(conics.sizes());
+    Tensor dop=storage.narrow(0,private_start+3*rows,rows).view(opacity.sizes());
+    Tensor dcolor=storage.narrow(0,private_start+4*rows,3*rows).view({a.cameras,a.n_per_cam,3});
     Tensor dbg, absolute, position_moments;
     if (background_gradient) {
         const auto& transmittance = saved.at(Transmittance);
@@ -230,5 +243,6 @@ PYBIND11_MODULE(_lite_raster_px2_raster_host, m) {
           pybind11::arg("alpha"), pybind11::arg("absgrad"), pybind11::arg("moments"),
           pybind11::arg("background_gradient"), pybind11::arg("frequency_threshold") = -1.,
           pybind11::arg("rgb_packed") = pybind11::none(), pybind11::arg("rgb_inverse") = pybind11::none(),
+          pybind11::arg("private_gradients") = pybind11::none(),
           pybind11::call_guard<pybind11::gil_scoped_release>());
 }

@@ -2,7 +2,7 @@
 // for lite_raster::FastRgbSession.
 // Upgrades over Stage 4D:
 //   - fast_project_and_emit: inline analytical slice-walk up to 32 tiles (slashes walkLarge 10x!)
-//   - cov2d_sh_adam_step_kernel: SINGLE read of sh_rest_rg/b (value+grad in Phase B!),
+//   - cov2d_sh_adam_step_kernel: SINGLE read of each SH coefficient (value+grad in Phase B!),
 //     ZERO stack spill (STACK:0!), smem ShViewStage7 (0 reg_sh pressure!),
 //     scales/rots/op/DC committed in Phase A, means committed in Phase C (reloaded from L1).
 #include <cub/cub.cuh>
@@ -53,16 +53,28 @@ __device__ __forceinline__ V4 load_model_rotation(const float* data) {
     return V4(q.x, q.y, q.z, q.w);
 }
 
+__device__ __forceinline__ auto* sh_rest_exponents(ShRestBlock& block) {
+    return reinterpret_cast<planar_adam::ShRestExponent*>(block.exponent_storage);
+}
+
+__device__ __forceinline__ const auto* sh_rest_exponents(const ShRestBlock& block) {
+    return reinterpret_cast<const planar_adam::ShRestExponent*>(block.exponent_storage);
+}
+
+__device__ __forceinline__ float3 read_sh_coefficient(
+    const ShRestCoefficient& coefficient, int lane, planar_adam::ShRestExponent exponent) {
+    return planar_adam::decode_sh_rest_coeff(coefficient.rg[lane], coefficient.blue[lane], exponent);
+}
+
 // Inline register-free SH color accumulation (eliminates float bv[16] array in projection!)
 template <int Degree>
 __device__ __forceinline__ void eval_sh_and_accum(
     float x, float y, float z,
-    const uint16_t* __restrict__ sh_rg, const int8_t* __restrict__ sh_b,
-    int64_t cap, int i, const planar_adam::ShRestExponent* __restrict__ rexp,
+    const ShRestBlock& block, int lane, const planar_adam::ShRestExponent* __restrict__ rexp,
     float& r, float& g, float& b_col) {
     if constexpr (Degree == 0) return;
     auto acc = [&](int rk, float bk) {
-        const float3 ck = planar_adam::load_sh_rest_coeff_exp(sh_rg, sh_b, cap, rk, i, rexp[rk]);
+        const float3 ck = read_sh_coefficient(block.coefficients[rk], lane, rexp[rk]);
         r     = fmaf(bk, ck.x, r);
         g     = fmaf(bk, ck.y, g);
         b_col = fmaf(bk, ck.z, b_col);
@@ -934,28 +946,23 @@ extern "C" int fast_publish_mapped(const lite_raster::fast::SessionBuffers* buf,
     return cudaGetLastError();
 }
 
-extern "C" int fast_sh_rest_exponent_group_bytes() {
-    using namespace lite_raster::planar_adam;
-    return kShRestExpStride * sizeof(ShRestExponent);
-}
-
-extern "C" int fast_quantize_sh_rest_init(const float* src_n15x3, uint16_t* dst_rg, int8_t* dst_b,
-                                          int8_t* dst_exp, int n, int cap, cudaStream_t stream) {
+extern "C" int fast_quantize_sh_rest_init(const float* src_n15x3, lite_raster::fast::ShRestBlock* dst,
+                                          int n, cudaStream_t stream) {
     const int n_al = (n + 31) & ~31;
     const int blocks = (n_al + 127) / 128;
     if (blocks > 0) {
         lite_raster::fast::quantize_sh_rest_init_kernel<<<blocks, 128, 0, stream>>>(
-            src_n15x3, dst_rg, dst_b, dst_exp, n, cap);
+            src_n15x3, dst, n);
     }
     return cudaGetLastError();
 }
 
-extern "C" int fast_dequantize_sh_rest(const uint16_t* src_rg, const int8_t* src_b, const int8_t* src_exp,
-                                       float* dst_n15x3, int n, int cap, cudaStream_t stream) {
+extern "C" int fast_dequantize_sh_rest(const lite_raster::fast::ShRestBlock* src,
+                                       float* dst_n15x3, int n, cudaStream_t stream) {
     const int blocks = (n + 127) / 128;
     if (blocks > 0) {
         lite_raster::fast::dequantize_sh_rest_kernel<<<blocks, 128, 0, stream>>>(
-            src_rg, src_b, src_exp, dst_n15x3, n, cap);
+            src, dst_n15x3, n);
     }
     return cudaGetLastError();
 }
@@ -970,7 +977,7 @@ extern "C" int fast_decode_opacity_variance(const uint16_t* geom_mv, const uint1
     return cudaGetLastError();
 }
 
-extern "C" int fast_zero_moments_rows(uint16_t* geom_mv, uint32_t* sh_mv,
+extern "C" int fast_zero_moments_rows(uint16_t* geom_mv, lite_raster::fast::ShMomentBlock* sh_mv,
                                       const int64_t* rows, int n_rows, int cap, cudaStream_t stream) {
     const int blocks = (n_rows + 127) / 128;
     if (blocks > 0) {
@@ -1053,12 +1060,12 @@ extern "C" int fast_transfer_geometry_moments(uint16_t* target, const uint16_t* 
 }
 
 extern "C" int fast_rebind_compact_sh_and_moments(
-    const uint16_t* src_sh_rg, const int8_t* src_sh_b, const int8_t* src_sh_exp,
+    const lite_raster::fast::ShRestBlock* src_sh_rest,
     const uint16_t* src_geom_mv, const uint16_t* src_geom_exp,
-    const uint32_t* src_sh_mv, const void* src_sh_exp_m,
-    uint16_t* dst_sh_rg, int8_t* dst_sh_b, int8_t* dst_sh_exp,
+    const lite_raster::fast::ShMomentBlock* src_sh_mv, const void* src_sh_exp_m,
+    lite_raster::fast::ShRestBlock* dst_sh_rest,
     uint16_t* dst_geom_mv, uint16_t* dst_geom_exp,
-    uint32_t* dst_sh_mv, void* dst_sh_exp_m,
+    lite_raster::fast::ShMomentBlock* dst_sh_mv, void* dst_sh_exp_m,
     const int32_t* order, const int32_t* raw_src,
     int n_keep, int new_n, int source_stride, int target_stride, bool reset_moments, cudaStream_t stream) {
     using lite_raster::planar_adam::ShMomentExponent;
@@ -1068,13 +1075,13 @@ extern "C" int fast_rebind_compact_sh_and_moments(
     const int blocks = min(2048, (((new_n + 31) & ~31) + 127) / 128);
     if (reset_moments) {
         lite_raster::fast::rebind_compact_warp_kernel<true><<<blocks, 128, 0, stream>>>(
-            src_sh_rg, src_sh_b, src_sh_exp, src_geom_mv, src_geom_exp, src_sh_mv, src_exp,
-            dst_sh_rg, dst_sh_b, dst_sh_exp, dst_geom_mv, dst_geom_exp, dst_sh_mv, dst_exp,
+            src_sh_rest, src_geom_mv, src_geom_exp, src_sh_mv, src_exp,
+            dst_sh_rest, dst_geom_mv, dst_geom_exp, dst_sh_mv, dst_exp,
             order, raw_src, n_keep, new_n, source_stride, target_stride);
     } else {
         lite_raster::fast::rebind_compact_warp_kernel<false><<<blocks, 128, 0, stream>>>(
-            src_sh_rg, src_sh_b, src_sh_exp, src_geom_mv, src_geom_exp, src_sh_mv, src_exp,
-            dst_sh_rg, dst_sh_b, dst_sh_exp, dst_geom_mv, dst_geom_exp, dst_sh_mv, dst_exp,
+            src_sh_rest, src_geom_mv, src_geom_exp, src_sh_mv, src_exp,
+            dst_sh_rest, dst_geom_mv, dst_geom_exp, dst_sh_mv, dst_exp,
             order, raw_src, n_keep, new_n, source_stride, target_stride);
     }
     return cudaGetLastError();
@@ -1087,14 +1094,14 @@ extern "C" int fast_rebind_core_params(
     float* dst_means, float* dst_scales, float* dst_rots,
     float* dst_ops, float* dst_dc,
     const int32_t* order, const int32_t* raw_src,
-    int n_keep, int new_n, int cap, cudaStream_t stream) {
+    int n_keep, int new_n, cudaStream_t stream) {
     if (new_n <= 0) return cudaSuccess;
     const int blocks = min(2048, (new_n + 255) / 256);
     lite_raster::fast::rebind_core_params_kernel<<<blocks, 256, 0, stream>>>(
         src_means, src_scales, src_rots, src_ops, src_dc,
         ov_means, ov_scales, ov_ops,
         dst_means, dst_scales, dst_rots, dst_ops, dst_dc,
-        order, raw_src, n_keep, new_n, cap);
+        order, raw_src, n_keep, new_n);
     return cudaGetLastError();
 }
 

@@ -164,11 +164,11 @@ lite_raster::AdamGroup adam_group(const AdamBinding& binding,c10::Device device,
 using DensityTensors = std::array<std::optional<Tensor>,8>;
 using DensityRates = std::array<float,7>;
 
-void adam(const Tensors &saved,const Tensors &color,const Tensors &grads,
-          const std::array<AdamBinding,6>& bindings,
-          int degree,int width,int height,float eps,float radius_clip,
-          const DensityTensors *density=nullptr,const DensityRates *rates=nullptr) {
-    const Tensor &ids=color[0],&dirs=color[1];
+template<class SubmitSH>
+void submit_adam(const Tensors &saved,const Tensor &ids,const Tensors &grads,
+                 const std::array<AdamBinding,4>& bindings, const Tensor &direction,
+                 int width,int height,float eps,float radius_clip,SubmitSH sh,
+                 const DensityTensors *density,const DensityRates *rates) {
     const int n=ids.numel(), cameras=saved[2].size(0);
     if (!n) return;
     c10::cuda::CUDAGuard guard(ids.device());
@@ -176,16 +176,7 @@ void adam(const Tensors &saved,const Tensors &color,const Tensors &grads,
     lite_raster::ProjectionStep step{};
     const auto device=ids.device();
     for (int k=0;k<4;++k) step.groups[k]=adam_group(bindings[k],device,k);
-    const lite_raster::AdamGroup color_groups[]={adam_group(bindings[4],device,4),adam_group(bindings[5],device,5)};
-    const int sh_capacity=1+std::get<0>(bindings[5]).size(1);
-    const bool direction_grad=degree>0;
-    Tensor direction=direction_grad ? at::empty_like(dirs) : Tensor();
-    void *sh_buffers[]={ptr(ids),ptr(dirs),ptr(color[2]),ptr(color[3]),
-                         direction_grad ? ptr(direction) : nullptr};
-    auto sh=[&] {
-        check(colors_adam_ex(sh_buffers,color_groups,n,degree,sh_capacity,
-                             cameras,stream,direction_grad,true));
-    };
+    const bool direction_grad=direction.defined();
     lite_raster::ProjectionArgs args{};
     args.mean=fptr(saved[0]); args.scale=fptr(saved[1]);
     args.view=fptr(saved[2]); args.K=fptr(saved[3]); args.center=fptr(saved[4]);
@@ -239,12 +230,33 @@ void adam(const Tensors &saved,const Tensors &color,const Tensors &grads,
                       : projection_adam(&args,0,stream,true,&step));
     };
     if (direction_grad) {
-        sh();
+        sh(stream);
         geometry();
     } else {
         geometry();
-        sh();
+        sh(stream);
     }
+}
+
+void adam(const Tensors &saved,const Tensors &color,const Tensors &grads,
+          const std::array<AdamBinding,6>& bindings,
+          int degree,int width,int height,float eps,float radius_clip,
+          const DensityTensors *density=nullptr,const DensityRates *rates=nullptr) {
+    const Tensor &ids=color[0],&dirs=color[1];
+    if (!ids.numel()) return;
+    const auto device=ids.device();
+    const lite_raster::AdamGroup color_groups[]={adam_group(bindings[4],device,4),adam_group(bindings[5],device,5)};
+    const int sh_capacity=1+std::get<0>(bindings[5]).size(1);
+    const bool direction_grad=degree>0;
+    Tensor direction=direction_grad ? at::empty_like(dirs) : Tensor();
+    void *sh_buffers[]={ptr(ids),ptr(dirs),ptr(color[2]),ptr(color[3]),
+                         direction_grad ? ptr(direction) : nullptr};
+    auto sh=[&](cudaStream_t stream) {
+        check(colors_adam_ex(sh_buffers,color_groups,ids.numel(),degree,sh_capacity,
+                             saved[2].size(0),stream,direction_grad,true));
+    };
+    const std::array<AdamBinding,4> geometry{bindings[0],bindings[1],bindings[2],bindings[3]};
+    submit_adam(saved,ids,grads,geometry,direction,width,height,eps,radius_clip,sh,density,rates);
 }
 }
 
@@ -257,6 +269,13 @@ PYBIND11_MODULE(_lite_raster_rgb_training, m) {
                     const std::array<AdamBinding,6>& bindings,
                     int degree,int width,int height,float eps,float radius_clip) {
         adam(saved,color,grads,bindings,degree,width,height,eps,radius_clip);
+    });
+    m.def("geometry_adam",[](const Tensors &saved,const Tensor &ids,const Tensors &grads,
+                             const std::array<AdamBinding,4>& bindings,const std::optional<Tensor> &direction,
+                             int width,int height,float eps,float radius_clip,
+                             const std::optional<DensityTensors> &density,const std::optional<DensityRates> &rates) {
+        submit_adam(saved,ids,grads,bindings,direction.value_or(Tensor()),width,height,eps,radius_clip,
+                    [](cudaStream_t) {},density ? &*density : nullptr,rates ? &*rates : nullptr);
     });
     m.def("adam_density",[](const Tensors &saved,const Tensors &color,const Tensors &grads,
                             const std::array<AdamBinding,6>& bindings,

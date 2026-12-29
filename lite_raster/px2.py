@@ -71,7 +71,7 @@ class _Raster(torch.autograd.Function):
         return _Raster.adjoint(ctx, rgb, alpha)
 
     @staticmethod
-    def adjoint(ctx, rgb, alpha, packed=None):
+    def adjoint(ctx, rgb, alpha, packed=None, *, private_gradients=None):
         xy, points, conics, opacity, colors, bg, ids, *saved = ctx.saved_tensors
         if (getattr(xy, "compute_max_transmittance", False) or getattr(xy, "compute_blend_weight", False)
                 or getattr(xy, "auxiliary_absgrad_candidates", None) is not None):
@@ -80,6 +80,8 @@ class _Raster(torch.autograd.Function):
         options = {} if frequency_threshold is None else {"frequency_threshold": frequency_threshold}
         if packed is not None:
             options.update(rgb_packed=packed[0], rgb_inverse=packed[1])
+        if private_gradients is not None:
+            options["private_gradients"] = private_gradients
         grads = ctx.module.adjoint(points, conics, opacity, colors, bg, ids, saved,
                                    _batch_view(rgb, ctx.unbatched), _batch_view(alpha, ctx.unbatched),
                                    bool(getattr(xy, "lite_absgrad", False)),

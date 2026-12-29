@@ -21,7 +21,7 @@ class BackwardAdam:
 
     def __init__(self, optimizers, bounds_updates, *, fused_gather=False, recompute_geometry=False,
                  fuse_tile_count=False, sh_direction_grad=False, selective_adam=False, native_rgb=False,
-                 tile=DEFAULT_TILE, bucket_forward_strips=1):
+                 tile=DEFAULT_TILE, bucket_forward_strips=1, block32_sh=False):
         self.groups = {group["name"]: (opt, group) for opt in optimizers for group in opt.param_groups}
         self.bounds_updates = bounds_updates
         self._pending_geometry = self._pending_colors = None
@@ -35,6 +35,26 @@ class BackwardAdam:
         self.native_rgb = native_rgb
         self.tile = tile
         self.bucket_forward_strips = bucket_forward_strips
+        self.block32_sh = block32_sh
+        self._block_sh = None
+
+    def prepare_block_sh(self, param, ids):
+        if self.block32_sh and param.numel():
+            from .sh_block32 import pack_sh
+
+            if not getattr(ids, "_physical_block32", False):
+                raise ValueError("Block-32 SH Adam requires projection rows from the physical cluster selector")
+
+            opt, group = self.groups["shs_rest"]
+            if group["params"][0] is not param:
+                raise RuntimeError("Block-32 SH requires the current high-order SH Parameter")
+            self._block_sh = getattr(param, "_block32_sh", None)
+            if self._block_sh is None:
+                state = opt.state[param]
+                if "step" not in state:
+                    state["step"] = torch.tensor(0.)
+                self._block_sh = pack_sh(param, state)
+        return self._block_sh
 
     def _queue_geometry(self, ctx, upstream, d_opacity, d_scale):
         if self._applied or self._pending_geometry is not None:
@@ -61,6 +81,12 @@ class BackwardAdam:
         if any(p.grad is not None for _, group in self.groups.values() for p in group["params"]):
             raise RuntimeError("fused_backward_adam received an additional raw parameter gradient. "
                                "Use ordinary LiteGSAdam for parameter regularizers.")
+        if self._block_sh is not None and colors is not None:
+            param = colors[3][1]
+            current = self.groups["shs_rest"][1]["params"][0]
+            if current is not param or getattr(param, "_block32_sh", None) is not self._block_sh:
+                raise RuntimeError("SH rows were replaced or materialized between forward and fused Adam. "
+                                   "Access dense high-order SH after the pending update.")
         if geometry is not None and self.recompute_geometry and self._geometry_versions != tuple(
                 p._version for p in geometry[0][12:]):
             raise RuntimeError("Raw geometry changed before the recomputed fused Adam backward")
@@ -73,7 +99,8 @@ class BackwardAdam:
                 raise RuntimeError("SH direction gradients require a pending fused projection backward")
             # Read the old SH coefficients before either geometry or color parameters change.
             geometry_binding = self._geometry_binding(*geometry, pending_direction=True)
-            color_binding = self._bind(self.colors, colors[3], (True, True))
+            color_binding = (None if self._block_sh is not None
+                             else self._bind(self.colors, colors[3], (True, True)))
             direction = self._step_colors(*colors, binding=color_binding)
             saved, spec, state, upstream, d_opacity, d_scale = geometry
             upstream = list(upstream)
@@ -94,14 +121,31 @@ class BackwardAdam:
                 or upstream[1] is None or upstream[3] is None
                 or any(g is not None for i,g in enumerate(upstream) if i not in (1,3))):
             return False
-        groups, written = self._bind(self.geometry + self.colors, (*saved[12:], *params), (True,) * 6, native=True)
-        extension = rgb_training_extension(gpu_cc(ids.device), self.tile, self.bucket_forward_strips)
-        launch = extension.adam if self.density is None else extension.adam_density
-        launch(
-            [saved[3],saved[4],saved[6],saved[7],saved[8],saved[9],saved[10],*saved[12:]],
-            [ids,dirs,gate,grad.contiguous()],
-            [upstream[1].contiguous(),upstream[3].contiguous(),d_opacity.contiguous()],
-            groups,degree,*spec[:4],*(self.density or ()))
+        packed = self._block_sh is not None
+        if packed:
+            groups, written = self._bind(self.geometry + self.colors[:1], (*saved[12:], params[0]),
+                                         (True,) * 5, native=True)
+            extension = rgb_training_extension(gpu_cc(ids.device), self.tile, self.bucket_forward_strips,
+                                               block32_sh=True)
+        else:
+            groups, written = self._bind(self.geometry + self.colors, (*saved[12:], *params), (True,) * 6, native=True)
+            extension = rgb_training_extension(gpu_cc(ids.device), self.tile, self.bucket_forward_strips)
+        saved_inputs = [saved[3], saved[4], saved[6], saved[7], saved[8], saved[9], saved[10], *saved[12:]]
+        grad_inputs = [upstream[1].contiguous(), upstream[3].contiguous(), d_opacity.contiguous()]
+        color_inputs = [ids, dirs, gate, grad.contiguous()]
+        if packed:
+            block = self._block_sh
+            seed = (block.state.get("sh32_seed", 0) + 1) & 0xffffffff
+            group = self.groups["shs_rest"][1]
+            extension.adam(saved_inputs, color_inputs, grad_inputs, groups, (block.values, block.moments),
+                           (group["lr"], *group["betas"], group["eps"], seed), degree, block.capacity,
+                           *spec[:4], *(self.density or (None, None)))
+            if len(ids):
+                block.state["sh32_seed"] = seed
+                written.append(params[1])
+        else:
+            launch = extension.adam if self.density is None else extension.adam_density
+            launch(saved_inputs, color_inputs, grad_inputs, groups, degree, *spec[:4], *(self.density or ()))
         self.density = None
         if len(ids):
             torch.autograd.graph.increment_version(written)
@@ -140,6 +184,15 @@ class BackwardAdam:
         return groups, written
 
     def _step_colors(self, ids, dirs, gate, params, grad, degree, binding=None):
+        if self._block_sh is not None:
+            groups, written = self._bind(("shs_dc",), params[:1], (True,))
+            direction = torch.empty_like(dirs) if self.sh_direction_grad and degree and dirs.requires_grad else None
+            if len(ids):
+                group = self.groups["shs_rest"][1]
+                self._block_sh.step((ids, dirs, gate, grad.contiguous(), direction), groups[0],
+                                    (group["lr"], *group["betas"], group["eps"]), ids, dirs, degree, self.selective_adam)
+                torch.autograd.graph.increment_version((*written, params[1]))
+            return direction
         groups, written = binding if binding is not None else self._bind(self.colors, params, (True, True))
         direction_enabled = self.sh_direction_grad and degree>0 and dirs.requires_grad
         direction = torch.empty_like(dirs) if direction_enabled else None
@@ -201,6 +254,8 @@ def project_pending_rgb(ctx, bounds, pre, raw, adam, spec, tile, updates, *, one
             raw, view, K, center, clusters, count, bounds.size, w, h, eps, clip, tile_shape(tile),
             onesweep, compact_box_mult, compensate, compensate_grad, interleave)
     *isects, compensation = tail
+    if adam.block32_sh:
+        ids._physical_block32 = bounds.size % 32 == 0
     bounds.last_rows = ids
     empty = scales.new_empty(0)
     ctx.spec, ctx.adam = spec, adam
