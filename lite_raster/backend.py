@@ -65,7 +65,9 @@ class ProjectionArgs(ct.Structure):
 def library(source, cc, channels=0, flags=0, variant=(), *, tile=DEFAULT_TILE, forward_strips=1):
     lib = ct.CDLL(str(compiled_path(source, cc, channels, flags, variant, tile=tile,
                                    forward_strips=forward_strips)))
-    if source in RASTER_LIBRARIES:
+    if source == "chunk_backward" and variant == ("reproducible",):
+        lib.launch_reproducible.argtypes = [ct.POINTER(Args), P, P, P, ct.c_int, P]
+    elif source in RASTER_LIBRARIES:
         lib.launch.argtypes = [ct.POINTER(Args), P, ct.c_bool]
     elif source in BUCKET_LIBRARIES:
         lib.bucket_launch.argtypes = [ct.POINTER(BucketArgs), P, ct.c_bool]
@@ -81,6 +83,9 @@ def library(source, cc, channels=0, flags=0, variant=(), *, tile=DEFAULT_TILE, f
         lib.handhold_pixel_loss.argtypes = [P] * 8 + [ct.c_int] + [ct.c_float] * 3 + [ct.c_bool, ct.c_bool, P]
     elif source == "visibility_weights":
         lib.visibility_weights.argtypes = [P] * 9 + [ct.c_int] * 6 + [ct.c_bool, P]
+    elif source == "stable_sampling":
+        lib.launch_sample.argtypes = [P, P, P, ct.c_int, ct.c_uint64, ct.c_uint64, P]
+        lib.launch_children.argtypes = [P, P, P, ct.c_int, ct.c_uint64, P]
     elif source == "joint_loss":
         lib.joint_loss.argtypes = [ct.POINTER(P), ct.c_int, ct.c_int, ct.c_int, ct.c_float, ct.c_float, ct.c_bool, P]
     elif source == "rgb_removal":

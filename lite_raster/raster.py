@@ -1,7 +1,9 @@
 import ctypes as ct
 import warnings
+from contextlib import nullcontext
 from enum import IntFlag
 from functools import lru_cache
+from threading import Lock
 from typing import NamedTuple
 
 import torch
@@ -60,8 +62,32 @@ class RasterResult(NamedTuple):
     hit: torch.Tensor | None
 
 
+class ReproducibleWorkspace:
+    """Reuse per-intersection gradient scratch on each device and CUDA stream."""
+
+    def __init__(self):
+        self.buffers = {}
+        self.lock = Lock()
+
+    def __reduce__(self):
+        # Scratch and its lock belong to the current process.
+        return type(self), ()
+
+    def take(self, xy, length):
+        stream = torch.cuda.current_stream(xy.device)
+        key = (xy.device, stream.cuda_stream)
+        buffer = self.buffers.get(key)
+        if buffer is None or buffer.numel() < length:
+            quantum = (32 << 20) // xy.element_size()
+            self.buffers.pop(key, None)
+            del buffer
+            buffer = xy.new_empty(((length + quantum - 1) // quantum) * quantum)
+            self.buffers[key] = buffer
+        return buffer[:length]
+
+
 def _run(inputs, outputs, cache, spec, upstream=(), grads=(), absolute=None, moments=None, candidates=None,
-         max_transmittance=None, blend_weight=None):
+         max_transmittance=None, blend_weight=None, reduction=()):
     width, height, flags, backward_impl, *extra = spec
     bucket_options = extra[0] if extra else _bucket.BucketOptions()
     tile = extra[2] if len(extra) > 2 else DEFAULT_TILE
@@ -93,6 +119,20 @@ def _run(inputs, outputs, cache, spec, upstream=(), grads=(), absolute=None, mom
             return
         source = _BACKWARD_SOURCES[backward_impl] if grads else "raster"
         channels = 0 if source == "chunk_backward" and upstream[0] is None else colors.shape[-1]
+        if reduction:
+            slots, ends, workspace = reduction
+            count = slots.numel()
+            if not count:
+                return
+            # The CUDA launcher clears one byte per intersection in the suffix.
+            length = count * (16 if moments is not None else 12) + (count + 3) // 4
+            lib = library("chunk_backward", gpu_cc(xy.device), 3, variant=("reproducible",), tile=tile)
+            # A Python thread can enqueue work on a stream shared with another caller.
+            with (workspace.lock if workspace is not None else nullcontext()):
+                partials = xy.new_empty(length) if workspace is None else workspace.take(xy, length)
+                check_launch(lib.launch_reproducible(ct.byref(args), pointer(slots), pointer(ends),
+                                                     pointer(partials), ends.numel(), torch.cuda.current_stream().cuda_stream))
+            return
         lib = library(source, gpu_cc(xy.device), channels, flags, tile=tile)
         check_launch(
             lib.launch(ct.byref(args), torch.cuda.current_stream().cuda_stream, bool(grads))
@@ -101,7 +141,7 @@ def _run(inputs, outputs, cache, spec, upstream=(), grads=(), absolute=None, mom
 
 class _Raster(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, xy, conic, opacity, colors, z, plane, normals, bg, K, offsets, ids, spec):
+    def forward(ctx, xy, conic, opacity, colors, z, plane, normals, bg, K, offsets, ids, spec, *reduction):
         w, h, f, impl, *extra = spec
         bucket_options = extra[0] if extra else _bucket.BucketOptions()
         flat_gradients = extra[1] if len(extra)>1 else False
@@ -142,7 +182,12 @@ class _Raster(torch.autograd.Function):
         if impl == "bucket":
             cache += _bucket.allocate(xy, ids, w, h, f, colors.shape[-1], bucket_options, tile)
         _run(inputs, outputs, cache, (w, h, f, impl, bucket_options, flat_gradients, tile))
-        ctx.save_for_backward(*inputs, *outputs, *cache)
+        ctx.reproducible = bool(reduction)
+        if ctx.reproducible:
+            slots, ends, ctx.workspace = reduction
+            ctx.save_for_backward(*inputs, *outputs, *cache, slots, ends)
+        else:
+            ctx.save_for_backward(*inputs, *outputs, *cache)
         if hit is not None:
             ctx.mark_non_differentiable(hit)
         ctx.set_materialize_grads(False)
@@ -151,6 +196,11 @@ class _Raster(torch.autograd.Function):
     @staticmethod
     def backward(ctx, *out_grads):
         saved = ctx.saved_tensors
+        reduction = ()
+        if ctx.reproducible:
+            slots, ends = saved[-2:]
+            reduction = (slots, ends, ctx.workspace)
+            saved = saved[:-2]
         inputs, outputs, cache = saved[:11], saved[11:20], saved[20:]
         width, height, flags, impl, bucket_options, flat_gradients, tile = ctx.spec
         xy = inputs[0]
@@ -160,6 +210,10 @@ class _Raster(torch.autograd.Function):
                          or getattr(xy, "compute_max_transmittance", False))
         collect_weight = (int(flags) & CHUNK_BLEND_WEIGHT
                           or getattr(xy, "compute_blend_weight", False))
+        if reduction and (candidates is not None or collect_max_t or collect_weight or
+                          out_grads[0] is None or any(g is not None for g in out_grads[1:])):
+            raise ValueError("Reproducible chunk backward requires an RGB adjoint without auxiliary maps, "
+                             "candidate-only AbsGrad or blend statistics")
         flags = Mode(int(flags) & _ALL_FLAGS)
         if candidates is not None:
             if xy.ndim == 3:
@@ -220,7 +274,7 @@ class _Raster(torch.autograd.Function):
         max_t = xy.new_zeros(xy.shape[:-1]) if collect_max_t else None
         weight = xy.new_zeros(xy.shape[:-1]) if collect_weight else None
         _run(inputs, outputs, cache, (width, height, flags, impl, bucket_options, flat_gradients, tile), upstream, grads, absolute, moments,
-             candidates if abs_only else None, max_t, weight)
+             candidates if abs_only else None, max_t, weight, reduction)
         if max_t is not None:
             previous = getattr(xy, "max_transmittance", None)
             xy.max_transmittance = max_t if previous is None else torch.maximum(previous, max_t)
@@ -236,14 +290,15 @@ class _Raster(torch.autograd.Function):
             xy.position_moments = moments if previous is None else previous + moments
             if state is not None:
                 state["pixel"] = xy.position_moments
-        return (*grads, None, None, None, None)
+        return tuple(grads) + (None,) * (4 + len(reduction))
 
 
 def rasterize(
     xy, conics, opacity, colors, z, planes, normals, background, K, offsets, ids, size, flags,
     *, backward_impl="warp", compute_max_transmittance=False, compute_blend_weight=False,
     bucket_size=128, bucket_half2=False, bucket_half_cache=False, bucket_lpt=True, bucket_packed=None,
-    flat_gradients=False, bucket_alpha_cap=.999, tile_size=16, bucket_forward_strips=1, bucket_packed_half2=False, bucket_vmm=False,
+    flat_gradients=False, bucket_alpha_cap=.999, tile_size=16, bucket_forward_strips=1, bucket_packed_half2=False,
+    bucket_vmm=False, reproducible_intersections=None, reproducible_workspace=None,
 ) -> RasterResult:
     """Single pinhole view, float32. Tile size is pixels in (width, height) order.
 
@@ -273,23 +328,27 @@ def rasterize(
                       backward_impl, compute_max_transmittance, compute_blend_weight, batched=False,
                       bucket_options=_bucket.BucketOptions(bucket_size, bucket_half2, bucket_half_cache, bucket_lpt, bucket_packed,
                                                            bucket_alpha_cap, bucket_forward_strips, bucket_packed_half2, bucket_vmm),
-                      flat_gradients=flat_gradients, tile_size=tile_size)
+                      flat_gradients=flat_gradients, tile_size=tile_size,
+                      reproducible_intersections=reproducible_intersections, reproducible_workspace=reproducible_workspace)
 
 
 def rasterize_batch(xy, conics, opacity, colors, z, planes, normals, background, K, offsets, ids, size, flags,
                     *, backward_impl="warp", compute_max_transmittance=False, compute_blend_weight=False,
                     bucket_size=128, bucket_half2=False, bucket_half_cache=False, bucket_lpt=True, bucket_packed=None,
-                    flat_gradients=False, bucket_alpha_cap=.999, tile_size=16, bucket_forward_strips=1, bucket_packed_half2=False, bucket_vmm=False):
+                    flat_gradients=False, bucket_alpha_cap=.999, tile_size=16, bucket_forward_strips=1,
+                    bucket_packed_half2=False, bucket_vmm=False, reproducible_intersections=None, reproducible_workspace=None):
     """Rasterize [B,N,2] projected centers into contiguous [B,C,H,W] images."""
     return _rasterize(xy, conics, opacity, colors, z, planes, normals, background, K, offsets, ids, size, flags,
                       backward_impl, compute_max_transmittance, compute_blend_weight, batched=True,
                       bucket_options=_bucket.BucketOptions(bucket_size, bucket_half2, bucket_half_cache, bucket_lpt, bucket_packed,
                                                            bucket_alpha_cap, bucket_forward_strips, bucket_packed_half2, bucket_vmm),
-                      flat_gradients=flat_gradients, tile_size=tile_size)
+                      flat_gradients=flat_gradients, tile_size=tile_size,
+                      reproducible_intersections=reproducible_intersections, reproducible_workspace=reproducible_workspace)
 
 
 def _rasterize(xy, conics, opacity, colors, z, planes, normals, background, K, offsets, ids, size, flags,
-               backward_impl, compute_max_transmittance, compute_blend_weight, batched, bucket_options, flat_gradients, tile_size):
+               backward_impl, compute_max_transmittance, compute_blend_weight, batched, bucket_options, flat_gradients, tile_size,
+               reproducible_intersections=None, reproducible_workspace=None):
     w, h = size
     tile = raster_tile_shape(tile_size)
     px2_requested = backward_impl == "px2"
@@ -344,6 +403,16 @@ def _rasterize(xy, conics, opacity, colors, z, planes, normals, background, K, o
         raise ValueError("At most 513 feature channels are supported")
     if max(w*h*max(3, channels), b*n*max(6, channels)) >= 2**31:
         raise ValueError("Image or feature array exceeds CUDA indexing limits")
+    reduction = ()
+    if reproducible_intersections is not None:
+        if (backward_impl != "chunk" or channels != 3
+                or (background is not None and background.requires_grad)):
+            raise ValueError("Reproducible rasterization requires RGB chunk backward and a fixed background")
+        slots, ends = reproducible_intersections
+        for tensor, shape, dtype in ((slots, ids.shape, torch.int32), (ends, (b * n,), torch.int64)):
+            if tensor.shape != shape or tensor.dtype != dtype or tensor.device != xy.device or not tensor.is_contiguous():
+                raise ValueError("Invalid reproducible intersection metadata")
+        reduction = (slots, ends, reproducible_workspace)
     if px2_requested:
         extra_outputs = Mode(flags) & ~(Mode.ALPHA | Mode.HIT)
         if bucket_options.alpha_cap != .99:
@@ -388,5 +457,6 @@ def _rasterize(xy, conics, opacity, colors, z, planes, normals, background, K, o
         offsets.contiguous(),
         ids.contiguous(),
         (w, h, spec_flags, backward_impl, bucket_options, flat_gradients, tile),
+        *reduction,
     )
     return RasterResult(*result)

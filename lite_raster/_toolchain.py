@@ -28,6 +28,7 @@ _INCLUDES = {
     "planar_adam_ops": ("planar_adam.cuh", "rounding.cuh"),
     "handhold_geometry_loss": (),
     "visibility_weights": (),
+    "stable_sampling": (),
     "raster": ("raster_args.cuh",),
     "warp_backward": ("raster_args.cuh",),
     "chunk_backward": ("raster_args.cuh", "chunk_maps.cuh", "raster_replay.cuh"),
@@ -189,6 +190,8 @@ def compiled_path(source, cc, channels=0, flags=0, variant=(), *, tile=DEFAULT_T
             options.append(f"-DLITE_RASTER_ALPHA_CAP={alpha[0]}f")
     elif source == "joint_loss" and variant == ("ssim3",):
         options.append("-DLITE_RASTER_SSIM3=1")
+    elif source == "chunk_backward" and variant == ("reproducible",) and channels == 3 and not flags:
+        options.append("-DLITE_RASTER_REPRODUCIBLE=1")
     elif variant:
         if source not in ("fused_projection", "cluster_cull", "cluster_bounds", "cluster_bounds_cached") or variant != ("opacity_aware",):
             raise ValueError(f"Unsupported specialization for {source}: {variant}")

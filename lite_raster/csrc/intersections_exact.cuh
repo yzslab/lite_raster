@@ -24,6 +24,17 @@ struct OrderedWriter {
     }
 };
 
+struct SlotWriter {
+    OrderedWriter writer;
+    int *slots;
+    __device__ void span(int u, int start, int end, bool along_y) {
+        for (int v = start; v < end; ++v) {
+            slots[writer.slot] = writer.slot;
+            writer.span(u, v, v + 1, along_y);
+        }
+    }
+};
+
 template<bool Precise, class Writer>
 __device__ int enumerate(TilePairs p, int i, float2 xy, int radius, const float *conic, Writer &writer) {
     if constexpr (Precise)
@@ -57,6 +68,18 @@ __global__ void intersections(int n, TilePairs pairs, const float2 *means, const
     }
 }
 
+template<bool UseSortKeys>
+__global__ void intersections_with_slots(int n, TilePairs pairs, const float2 *means, const int *radii,
+                                        const float *depths, const float *conics, const int64_t *ends, int *slots) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n || pairs.counts[i] == 0)
+        return;
+    uint32_t depth = UseSortKeys ? pairs.sort_keys[i] : __float_as_uint(depths[i]);
+    int tile_base = (i / pairs.points_per_camera) * pairs.width * pairs.height;
+    SlotWriter writer{{pairs, i, depth, tile_base, i ? static_cast<int>(ends[i - 1]) : 0}, slots};
+    enumerate<true>(pairs, i, means[i], radii[i], conics, writer);
+}
+
 template<bool Precise>
 void launch_intersections(int n, TilePairs pairs, const float2 *means, const int *radii,
                           const float *depths, const float *conics, const int64_t *ends, cudaStream_t stream) {
@@ -79,6 +102,12 @@ __global__ void tile_offsets(const int64_t *keys, int n, int *offsets, int tiles
     }
     offsets[tile] = lo;
 }
+
+__global__ void restore_intersection_rows(int *rows, const int *slots, const int *emitted_rows, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n)
+        rows[i] = emitted_rows[slots[i]];
+}
 }  // namespace
 
 extern "C" int intersect_tiles(const lite_raster::TilePairs *p, int n, const float2 *means, const int *radii,
@@ -86,6 +115,22 @@ extern "C" int intersect_tiles(const lite_raster::TilePairs *p, int n, const flo
     if (!n) return cudaSuccess;
     if (conics) launch_intersections<true>(n,*p,means,radii,depths,conics,ends,stream);
     else launch_intersections<false>(n,*p,means,radii,depths,conics,ends,stream);
+    return cudaGetLastError();
+}
+
+extern "C" int emit_intersection_slots(const lite_raster::TilePairs *p, int n, const float2 *means, const int *radii,
+                                       const float *depths, const float *conics, const int64_t *ends, int *slots,
+                                       cudaStream_t stream) {
+    const int blocks = (n - 1) / 256 + 1;
+    if (p->sort_keys)
+        intersections_with_slots<true><<<blocks,256,0,stream>>>(n,*p,means,radii,depths,conics,ends,slots);
+    else
+        intersections_with_slots<false><<<blocks,256,0,stream>>>(n,*p,means,radii,depths,conics,ends,slots);
+    return cudaGetLastError();
+}
+
+extern "C" int restore_intersections(int *rows, const int *slots, const int *emitted_rows, int n, cudaStream_t stream) {
+    restore_intersection_rows<<<(n - 1) / 256 + 1, 256, 0, stream>>>(rows, slots, emitted_rows, n);
     return cudaGetLastError();
 }
 

@@ -57,6 +57,9 @@ int projection_pending(const lite_raster::ProjectionArgs*,const lite_raster::Pro
 int projection_pending_counts(const int*,const int64_t*,int64_t*,bool,cudaStream_t);
 int intersect_tiles(const lite_raster::TilePairs*, int, const float2*, const int*, const float*, const float*,
                     const int64_t*, cudaStream_t);
+int emit_intersection_slots(const lite_raster::TilePairs*, int, const float2*, const int*, const float*, const float*,
+                            const int64_t*, int*, cudaStream_t);
+int restore_intersections(int*, const int*, const int*, int, cudaStream_t);
 int sort_pairs(void*, size_t*, int64_t*, int64_t*, int*, int*, int, int, int*, cudaStream_t);
 int encode_offsets(const int64_t*, int, int*, int, cudaStream_t);
 }

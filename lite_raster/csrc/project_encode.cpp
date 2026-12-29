@@ -17,7 +17,8 @@ void check(int status) {
     TORCH_CHECK(status == cudaSuccess, cudaGetErrorString(static_cast<cudaError_t>(status)));
 }
 
-std::array<Tensor, 4> encode_native(const ProjectionArgs& args, const Tensor& radii, const float* conics,
+template<bool Reproducible = false>
+std::array<Tensor, Reproducible ? 6 : 4> encode_native(const ProjectionArgs& args, const Tensor& radii, const float* conics,
                              const float* opacity, const std::array<int,2>& tile, cudaStream_t stream,
                              Tensor counts = {}, Tensor ends = {}, int64_t length = 0) {
     int width = (args.w - 1) / tile[0] + 1, height = (args.h - 1) / tile[1] + 1;
@@ -39,10 +40,21 @@ std::array<Tensor, 4> encode_native(const ProjectionArgs& args, const Tensor& ra
     }
     auto keys = at::empty({length}, radii.options().dtype(at::kLong));
     auto ids = at::empty({length}, radii.options());
+    Tensor slots;
     if (length) {
         pairs.keys = keys.data_ptr<int64_t>();
         pairs.ids = ids.data_ptr<int>();
-        intersect(ends.data_ptr<int64_t>());
+        Tensor emitted_rows;
+        if constexpr (Reproducible) {
+            emitted_rows = ids;
+            ids = at::empty_like(ids);
+            check(emit_intersection_slots(&pairs, args.cameras * args.n, static_cast<const float2*>(args.out[1]),
+                                          radii.data_ptr<int>(), static_cast<const float*>(args.out[2]), conics,
+                                          ends.data_ptr<int64_t>(), ids.data_ptr<int>(), stream));
+            pairs.ids = ids.data_ptr<int>();
+        } else {
+            intersect(ends.data_ptr<int64_t>());
+        }
         auto alt_keys = at::empty_like(keys);
         auto alt_ids = at::empty_like(ids);
         int bits = 32, selected = 0;
@@ -55,14 +67,24 @@ std::array<Tensor, 4> encode_native(const ProjectionArgs& args, const Tensor& ra
         sort(nullptr);
         auto scratch = at::empty({static_cast<int64_t>(bytes)}, radii.options().dtype(at::kByte));
         sort(scratch.data_ptr());
-        if (selected) {
+        if (selected)
             keys = alt_keys;
+        if constexpr (Reproducible) {
+            slots = selected ? alt_ids : ids;
+            ids = selected ? ids : alt_ids;
+            check(restore_intersections(ids.data_ptr<int>(), slots.data_ptr<int>(), emitted_rows.data_ptr<int>(),
+                                        length, stream));
+        } else if (selected) {
             ids = alt_ids;
         }
     }
     auto offsets = at::empty({args.cameras, height, width}, radii.options());
     check(encode_offsets(keys.data_ptr<int64_t>(), length, offsets.data_ptr<int>(), args.cameras * width * height, stream));
-    return {counts, keys, ids, offsets};
+    if constexpr (Reproducible)
+        return {counts, keys, ids, offsets, slots.defined() ? slots : ids,
+                ends.defined() ? ends : at::empty({0}, keys.options())};
+    else
+        return {counts, keys, ids, offsets};
 }
 
 #include "two_stage_sort_host.h"
@@ -96,8 +118,8 @@ std::array<Tensor, 4> binning(const Tensor &radii, const Tensor &xy, const Tenso
 }
 
 // Inputs are validated and outputs allocated by the projection autograd nodes.
-template<bool Precise>
-std::array<Tensor, 4> project_encode(const std::array<Tensor, 6>& inputs, const std::array<OptionalTensor, 10>& out,
+template<bool Precise, bool Reproducible = false>
+std::array<Tensor, Reproducible ? 6 : 4> project_encode(const std::array<Tensor, 6>& inputs, const std::array<OptionalTensor, 10>& out,
                                     const OptionalTensor& alpha, const OptionalTensor& adam_opacity,
                                     const OptionalTensor& sort_direction, const OptionalTensor& sort_keys,
                                     int w, int h, float eps, float clip, int mode, const std::array<int,2>& tile, int sort_impl,
@@ -105,6 +127,8 @@ std::array<Tensor, 4> project_encode(const std::array<Tensor, 6>& inputs, const 
                                     const OptionalTensor &lengths, bool recompute, bool fuse_count, bool omit_keys, float compact_box_mult) {
     c10::cuda::CUDAGuard guard(inputs[0].device());
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
+    if constexpr (Reproducible)
+        TORCH_CHECK(sort_impl == 0 && !adam_opacity && !omit_keys, "Reproducible projection requires regular pairs encoding");
     TORCH_CHECK(inputs[0].size(0) <= INT_MAX && w > 0 && h > 0 && tile[0] > 0 && tile[1] > 0, "Invalid projection dimensions");
     ProjectionArgs args{};
     args.mean = inputs[0].data_ptr<float>();
@@ -152,7 +176,11 @@ std::array<Tensor, 4> project_encode(const std::array<Tensor, 6>& inputs, const 
     if constexpr (Precise) {
         Tensor effective = adam_opacity ? *adam_opacity : alpha.value().reshape_as(*out[0]);
         if (!adam_opacity && out[7]) effective = effective * (*out[7]);
-        return encode(args, *out[0], static_cast<const float*>(args.out[3]), effective.data_ptr<float>(), tile, stream, sort_impl, counts, omit_keys);
+        const auto conics = static_cast<const float*>(args.out[3]);
+        if constexpr (Reproducible)
+            return encode_native<true>(args, *out[0], conics, effective.data_ptr<float>(), tile, stream);
+        else
+            return encode(args, *out[0], conics, effective.data_ptr<float>(), tile, stream, sort_impl, counts, omit_keys);
     } else {
         return encode(args, *out[0], nullptr, nullptr, tile, stream, sort_impl, {}, omit_keys);
     }
@@ -246,5 +274,6 @@ PYBIND11_MODULE(_lite_raster_project_encode, m) {
           pybind11::arg("tile"), pybind11::arg("onesweep") = false, pybind11::arg("compact_box_mult") = 1.f);
     m.def("binning", &binning, pybind11::call_guard<pybind11::gil_scoped_release>());
     m.def("precise", &project_encode<true>, pybind11::call_guard<pybind11::gil_scoped_release>());
+    m.def("precise_reproducible", &project_encode<true, true>, pybind11::call_guard<pybind11::gil_scoped_release>());
     m.def("bbox", &project_encode<false>, pybind11::call_guard<pybind11::gil_scoped_release>());
 }

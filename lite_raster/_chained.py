@@ -25,7 +25,7 @@ def sort_option(implementation):
 
 def project_encode(inputs, outputs, spec, kind, tile, alpha, adam_opacity=None, *, sort=(None, None),
                    isect_sort="pairs", raw=None, ids=None, lengths=None, recompute=False, fuse_count=False,
-                   opacity_aware_radius=False, omit_keys=False, compact_box_mult=1.):
+                   opacity_aware_radius=False, omit_keys=False, compact_box_mult=1., reproducible=False):
     if kind not in ("precise", "bbox"):
         raise ValueError("chained_isect must be 'precise' or 'bbox'")
     if kind == "precise" and adam_opacity is None:
@@ -34,5 +34,9 @@ def project_encode(inputs, outputs, spec, kind, tile, alpha, adam_opacity=None, 
         alpha = _opacity(alpha, inputs[0], len(inputs[0]), len(inputs[3]))
     module = _extension(gpu_cc(inputs[0].device), opacity_aware_radius)
     launch = module.precise if kind == "precise" else module.bbox
+    if reproducible:
+        if kind != "precise" or isect_sort != "pairs" or adam_opacity is not None or omit_keys:
+            raise ValueError("Reproducible projection requires regular precise pairs encoding")
+        launch = module.precise_reproducible
     return launch(inputs, outputs, alpha, adam_opacity, *sort, *spec, tile_shape(tile), sort_option(isect_sort),
                   raw, ids, lengths, recompute, fuse_count, omit_keys, compact_box_mult)
