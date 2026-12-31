@@ -113,10 +113,10 @@ class _Projection(torch.autograd.Function):
             _run(inputs, outputs, (), (), (), spec, False, sort=sort, opacity_aware_radius=opacity_aware_radius)
             intersections = ()
         else:
-            kind, tile, opacity, isect_sort = isect
+            kind, tile, opacity, isect_sort, omit_keys = isect
             intersections = project_encode(inputs, outputs, spec, kind, tile, opacity, sort=sort, isect_sort=isect_sort,
                                            opacity_aware_radius=opacity_aware_radius, compact_box_mult=compact_box_mult,
-                                           reproducible=reproducible)
+                                           reproducible=reproducible, omit_keys=omit_keys)
         ctx.save_for_backward(*inputs, radii, conic, comp)
         ctx.position_moment_state = {}
         xy.position_moment_state = ctx.position_moment_state
@@ -158,10 +158,11 @@ class _Projection(torch.autograd.Function):
 def project(pre, means, scales, quats, eps=0.3, radius_clip=0., compensate=False, planes=False, normals=False,
             legacy=False, *, isect_opacities=None, tile_size=16, chained_isect=None,
             sort_direction=None, sort_keys=None, isect_sort="pairs", opacity_aware_radius=False, compact_box_mult=1.,
-            reproducible=False):
+            reproducible=False, omit_keys=False):
     """Optionally return tile lists. chained_isect='bbox' or 'precise' runs separate kernels
     in one C++ call. Precise encoding takes activated, pre-AA isect_opacities.
     Passing only isect_opacities selects chained precise encoding.
+    Set omit_keys to return an empty tensor in the sorted keys slot.
     See project_batch for the optional sort_direction and sort_keys buffers.
     """
     if pre[0].shape[:1] != (1,):
@@ -170,7 +171,8 @@ def project(pre, means, scales, quats, eps=0.3, radius_clip=0., compensate=False
         pre, means, scales, quats, eps, radius_clip, compensate, planes, normals, legacy,
         isect_opacities=isect_opacities, tile_size=tile_size, chained_isect=chained_isect,
         sort_direction=sort_direction, sort_keys=sort_keys, isect_sort=isect_sort,
-        opacity_aware_radius=opacity_aware_radius, compact_box_mult=compact_box_mult, reproducible=reproducible)
+        opacity_aware_radius=opacity_aware_radius, compact_box_mult=compact_box_mult, reproducible=reproducible,
+        omit_keys=omit_keys)
     return (full, planes_out.squeeze(0) if planes_out is not None else None,
             normals_out.squeeze(0) if normals_out is not None else None, *tail)
 
@@ -178,8 +180,11 @@ def project(pre, means, scales, quats, eps=0.3, radius_clip=0., compensate=False
 def project_batch(pre, means, scales, quats, eps=0.3, radius_clip=0., compensate=False, planes=False,
                   normals=False, legacy=False, *, isect_opacities=None, tile_size=16, chained_isect=None,
                   sort_direction=None, sort_keys=None, isect_sort="pairs", opacity_aware_radius=False, compact_box_mult=1.,
-                  reproducible=False):
+                  reproducible=False, omit_keys=False):
     """Project shared [N,3] means into B equal-sized views.
+
+    With chained encoding, omit_keys returns an empty int64 tensor in the
+    sorted keys slot. Reproducible rendering requires the full keys.
 
     With FP32 sort_direction [B,2], write sortable depth keys into the supplied
     int32 scratch tensor sort_keys [B,N]. Center depth stays in the projection
@@ -206,7 +211,9 @@ def project_batch(pre, means, scales, quats, eps=0.3, radius_clip=0., compensate
         chained_isect = "precise"
     if reproducible and (chained_isect != "precise" or isect_sort != "pairs" or view.requires_grad):
         raise ValueError("Reproducible projection requires precise pairs encoding and fixed camera poses")
-    isect = (chained_isect, tile_size, isect_opacities, isect_sort) if chained_isect is not None else None
+    if omit_keys and (chained_isect is None or reproducible):
+        raise ValueError("omit_keys requires chained encoding with reproducible=False")
+    isect = (chained_isect, tile_size, isect_opacities, isect_sort, omit_keys) if chained_isect is not None else None
     sort = _sort_buffers(sort_direction, sort_keys, means, b, n)
     result = _Projection.apply(*(t.contiguous() for t in inputs), (w, h, eps, radius_clip, mode),
                                compensate, isect, sort, opacity_aware_radius, compact_box_mult, reproducible)
