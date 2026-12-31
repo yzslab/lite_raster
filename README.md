@@ -72,7 +72,7 @@ Set `--model.renderer.cluster_size=128` to group Gaussian means in Morton order 
 
 To train with the separate LiteGS Adam optimizer, append `-c configs/litegs_adam.yaml --model.renderer.cluster_size=128` after the lite_raster renderer config. Adam reads compact gradients and updates global FP32 parameters and moments using the model row IDs. It updates all rows in selected clusters, including zero-gradient rows with previous momentum. An unclustered render with tile intersections selects primitives intersecting a tile. The compact renderer gathers trainable raw parameters before activation and supplies row-sparse gradients to LiteGSAdam parameter groups. A dense regularizer can contribute to the same parameter. Model and optimizer checkpoints retain their usual row-major layout.
 
-Clustered rendering requires the FasterGS MortonEncoding CUDA extension. Install it in the training environment with `python -m pip install --no-build-isolation ~/src/nerficg/src/CudaUtils/MortonEncoding`, adjusting the path to your nerficg checkout.
+Clustered rendering uses LiteRaster’s built-in CUDA Morton ordering.
 
 ## Operators
 

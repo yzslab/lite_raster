@@ -16,6 +16,8 @@ _CUDA_MIN = (12, 3)
 _CUDA_LIMIT = (13, 0)
 
 _HEADERS = {
+    "fast_image_io": (),
+    "fast_image_loss": (),
     "intersections": (
         SHARED_CSRC / "intersections_exact.cuh",
         SHARED_CSRC / "tile_intersections.cuh",
@@ -43,6 +45,8 @@ _HEADERS = {
 # Keep these definitions together with the native RGB build. The generic
 # renderer and user environment do not select the old benchmark ablations.
 _CUDA_OPTIONS = {
+    "fast_image_io": (),
+    "fast_image_loss": (),
     "eager_frequency": ("-I" + str(SHARED_CSRC),),
     "px2_autograd_forward": ("-DLITE_RASTER_PX2_AUTOGRAD",),
     "px2_autograd_backward": ("-DLITE_RASTER_PX2_AUTOGRAD", "-DLITE_PARITY_BACKWARD_SHARED_HALF_INPUTS"),
@@ -165,7 +169,9 @@ def compiled_path(source, cc, *, nvcc=None):
     digest = hashlib.sha256()
     digest.update(_version(nvcc))
     digest.update(_version(str(host)))
-    options.extend(("--use_fast_math", *_CUDA_OPTIONS[source]))
+    if source not in ("fast_image_io", "fast_image_loss"):
+        options.append("--use_fast_math")
+    options.extend(_CUDA_OPTIONS[source])
     if cc != 89 and source in ("intersections", "fast_rgb_kernels", "rgb_px2_backward", "px2_autograd_backward"):
         options.append("-DLITE_RASTER_RGB_PORTABLE_GPU")
     if cc == 90 and source == "intersections":

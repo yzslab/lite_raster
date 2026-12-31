@@ -2,7 +2,7 @@
                           int depth_bits, bool collect_stats, bool do_ema, bool freq_step,
                           bool cold_order, bool stale_order,
                           float inv_grad_scale, float freq_t_thresh, cudaStream_t stream,
-                          bool render_only = false, const StepControl* launch_control = nullptr) {
+                          bool render_only = false, const StepControl* launch_control = nullptr, bool image_forward = false) {
         const int tw = (W + px2::kTileW - 1) / px2::kTileW;
         const int th = (H + px2::kTileH - 1) / px2::kTileH;
         const int plane = tw * th;
@@ -104,7 +104,14 @@
         }
         check_cu(cudaEventRecord(ev_reorder_done_, side_stream_), "ev_reorder_rec");
 
-        check_cu(fast_loss_px2_u8_ctrl(&b, d_ctrl_, B, H, W, stream), "loss_px2");
+#ifdef LITE_RASTER_IMAGE_PIPELINE
+        if (image_forward) {
+            check_cu(instant_unpack_rgb(b.out_px2, image_rgb_.data_ptr<float>(), B, W, H, stream), "unpack_rgb");
+        } else
+#endif
+        {
+            check_cu(fast_loss_px2_u8_ctrl(&b, d_ctrl_, B, H, W, stream), "loss_px2");
+        }
 
         if (clear_beside_loss || clear_beside_forward) {
             // Register the low-priority clear after the main branch. The pre-forward
@@ -118,6 +125,19 @@
         if (clear_before_forward || clear_beside_loss || clear_beside_forward)
             check_cu(cudaStreamWaitEvent(stream, ev_clear_done_, 0), "main_wait_clear");
 
+#ifdef LITE_RASTER_IMAGE_PIPELINE
+        if (!image_forward)
+            record_backward(b, sh_deg, B, W, H, collect_stats, do_ema, freq_step,
+                            inv_grad_scale, freq_t_thresh, stream, render_only);
+    }
+
+    void record_backward(const SessionBuffers& b, int sh_deg, int B, int W, int H,
+                         bool collect_stats, bool do_ema, bool freq_step,
+                         float inv_grad_scale, float freq_t_thresh, cudaStream_t stream,
+                         bool render_only) {
+        const int tw = (W + px2::kTileW - 1) / px2::kTileW;
+        const int th = (H + px2::kTileH - 1) / px2::kTileH;
+#endif
         px2::Px2BackwardArgs bwd{};
         bwd.cameras = B; bwd.W = W; bwd.H = H; bwd.tw = tw; bwd.th = th;
         bwd.n_per_cam = b.cap; bwd.pixel_offset = 0.5f;
@@ -178,7 +198,8 @@
                !clear_beside_forward_ && !clear_at_projection_ && !gradient_epoch_.defined();
     }
 
-    void find_model_nodes(CapturedGraphEntry& entry, bool freq_step) {
+    void find_model_nodes(CapturedGraphEntry& entry, bool freq_step,
+                          bool projection_expected = true, bool adam_expected = true) {
         size_t count = 0;
         check_cu(cudaGraphGetNodes(entry.graph, nullptr, &count), "rebind_graph_node_count");
         std::vector<cudaGraphNode_t> nodes(count);
@@ -213,8 +234,11 @@
                 entry.model_nodes.push_back(node);
             }
         }
-        const size_t expected_nodes = 2u + size_t(freq_step) + size_t(patch_cached_clear_grid());
-        TORCH_CHECK(entry.projection_node && entry.adam_node && entry.model_nodes.size() == expected_nodes,
+        const size_t expected_nodes = size_t(projection_expected) + size_t(adam_expected)
+            + size_t(adam_expected && freq_step)
+            + size_t(projection_expected && patch_cached_clear_grid());
+        TORCH_CHECK(bool(entry.projection_node) == projection_expected && bool(entry.adam_node) == adam_expected
+                    && entry.model_nodes.size() == expected_nodes,
                     "Unexpected model consumers in captured training graph");
         entry.model_revision = model_revision_;
     }
@@ -271,8 +295,9 @@
                   float ema_inv_pow, bool collect_stats, bool do_ema, bool freq_step,
                   float freq_op_thresh, float freq_t_thresh, float eta_high, float eta_low,
                   float probe_radius, uint32_t freq_seed) {
-        TORCH_CHECK(!capacity_retry_.defined() || submitting_range_,
-                    "Capacity retry is available through run_range");
+        TORCH_CHECK(!capacity_retry_.defined() || submitting_range_ || (image_deferred_ && image_forward_),
+                    "Capacity retry is available through run_range or the guarded image boundary");
+        const auto launch_stream = image_forward_ ? image_execution_stream() : main_stream_;
         check_step(step, level_id, cam_indices, sh_deg);
         c10::cuda::CUDAGuard guard(means_.device());
         const int B = static_cast<int>(cam_indices.size());
@@ -375,14 +400,14 @@
         const bool replay = adam_replay_rounds_ > 0 && replay_at_step;
         bool project_step_control = false;
 #if defined(LITE_PARITY_PROJECT_STEP_CONTROL) && defined(LITE_PARITY_PUBLISH_RESETS_COUNTERS) && !defined(LITE_PARITY_CAPTURE_STEP_CONTROL)
-        project_step_control = !freq_step && adam_replay_rounds_ == 0 && n_ > 0
+        project_step_control = (!image_forward_ || image_projection_control_) && !freq_step && adam_replay_rounds_ == 0 && n_ > 0
             && active_projection_grid_ && patch_rebind_graphs_ && separate_projection_cameras_
             && entropy_reciprocals_.defined() && compact_geometry_.defined() && vis_words_.defined()
             && !clear_at_projection_ && !gradient_epoch_.defined();
 #endif
         const bool copy_control = !project_step_control;
         if (copy_control)
-            check_cu(cudaMemcpyAsync(d_ctrl_, &hc, sizeof(StepControl), cudaMemcpyHostToDevice, main_stream_), "ctrl_h2d");
+            check_cu(cudaMemcpyAsync(d_ctrl_, &hc, sizeof(StepControl), cudaMemcpyHostToDevice, launch_stream), "ctrl_h2d");
         if (replay) {
             // Use the same captured producer as the formal training graph, and freeze its optimizer inputs.
             CapturedGraphEntry prefix;
@@ -415,7 +440,7 @@
                      | (uint64_t(cached_clear_ && !clear_before_forward_ && !patch_cached_clear_grid()
                                  ? cached_clear_grid_blocks() : 0) << 39)
                      | ((patch_rebind_graphs_ ? 0ull : parameter_bank_) << 56)
-                     | (uint64_t(project_step_control) << 57);
+                     | (uint64_t(project_step_control) << 57) | (uint64_t(image_forward_) << 58);
 
         CapturedGraphEntry* hit = nullptr;
         for (auto& e : graph_cache_) {
@@ -442,9 +467,9 @@
             record_step_body(b, sh_deg, B, W, H, depth_bits, collect_stats, do_ema, freq_step,
                              cold_order, stale_order,
                              1.0f / grad_scale, freq_t_thresh, main_stream_, false,
-                             project_step_control ? &hc : nullptr);
+                             project_step_control ? &hc : nullptr, image_forward_);
             check_cu(cudaStreamEndCapture(main_stream_, &victim->graph), "end_capture");
-            if (patch_rebind_graphs_) find_model_nodes(*victim, freq_step);
+            if (patch_rebind_graphs_) find_model_nodes(*victim, freq_step, true, !image_forward_);
             check_cu(cudaGraphInstantiateWithFlags(&victim->exec, victim->graph,
                                                    cudaGraphInstantiateFlagUseNodePriority), "instantiate");
             victim->key = key;
@@ -455,7 +480,7 @@
             hit = victim;
         }
         if (patch_rebind_graphs_ && (hit->model_revision != model_revision_ ||
-            (adam_active_grid_ && hit->adam_blocks != adam_grid_blocks()) ||
+            (adam_active_grid_ && hit->adam_node && hit->adam_blocks != adam_grid_blocks()) ||
             (hit->cached_clear_node && hit->cached_clear_blocks != cached_clear_grid_blocks())))
             refresh_model_nodes(*hit, level_id, B);
 #ifdef LITE_PARITY_PROJECT_STEP_CONTROL
@@ -468,7 +493,7 @@
                      "update_projection_control");
         }
 #endif
-        check_cu(cudaGraphLaunch(hit->exec, main_stream_), "graph_launch");
+        check_cu(cudaGraphLaunch(hit->exec, launch_stream), "graph_launch");
         ++graph_launches_;
         if (allow_pair_growth_) mapped_.mark_submitted(step, main_stream_);
     }
@@ -574,3 +599,161 @@
             first = int(retry - sched_.begin());
         }
     }
+
+#ifdef LITE_RASTER_IMAGE_PIPELINE
+    Tensor image_view(Tensor& buffer, const ScheduledStep& step) {
+        const auto& level = levels_[step.level_id];
+        const int64_t batch = step.cam_indices.size();
+        return buffer.narrow(0, 0, batch * 3 * level.H * level.W).view({batch, 3, level.H, level.W});
+    }
+
+    void configure_image_pipeline(bool deferred, bool projection_control) {
+        TORCH_CHECK(capacity_retry_.defined() && !image_rgb_.defined(),
+                    "Configure capacity retry before initializing the image boundary");
+        image_deferred_ = deferred;
+        image_projection_control_ = projection_control;
+        image_torch_stream_ = c10::cuda::getCurrentCUDAStream().stream();
+        if (deferred && !h_image_status_)
+            check_cu(cudaHostAlloc(reinterpret_cast<void**>(&h_image_status_), 4 * sizeof(int), cudaHostAllocDefault),
+                     "allocate image capacity status");
+    }
+
+    void check_image_capacity() {
+        if (!image_deferred_) return;
+        TORCH_CHECK(pending_image_step_ < 0, "Check image capacity after backward");
+        check_cu(cudaMemcpyAsync(h_image_status_, capacity_retry_.data_ptr<int>(), 4 * sizeof(int),
+                                 cudaMemcpyDeviceToHost, image_torch_stream_), "read image capacity latch");
+        synchronize();
+        TORCH_CHECK(!h_image_status_[0], "Image workspace overflow at step ", h_image_status_[0],
+                    " (pairs=", h_image_status_[1], ", large overlaps=", h_image_status_[2],
+                    ", flags=", h_image_status_[3], "). This fit cannot be exported. "
+                    "Rerun with a larger workspace or image_deferred_capacity=false for synchronous recovery.");
+    }
+
+    Tensor forward_step(int index) {
+        TORCH_CHECK(index >= 0 && index < sched_.size() && pending_image_step_ < 0,
+                    "Expected one image forward followed by its backward step");
+        TORCH_CHECK(!allow_pair_growth_ && !adam_replay_rounds_,
+                    "Image boundary requires latched capacity checking and the ordinary Adam update");
+        c10::cuda::CUDAGuard guard(means_.device());
+        if (!image_rgb_.defined()) {
+            image_rgb_ = at::empty({out_px2_.numel()}, means_.options());
+            sync_torch_to_main();
+        }
+        {
+            struct ResetOnExit {
+                bool& value;
+                ~ResetOnExit() { value = false; }
+            } reset{image_forward_};
+            image_forward_ = true;
+            if (image_deferred_) {
+                TORCH_CHECK(c10::cuda::getCurrentCUDAStream().stream() == image_torch_stream_,
+                            "The image boundary must run on its configured PyTorch stream");
+                submit_range(index, index + 1);
+            } else {
+                run_range(index, index + 1);
+            }
+        }
+        sync_main_to_torch();
+        pending_image_step_ = index;
+        return image_view(image_rgb_, sched_[index]);
+    }
+
+    Tensor reference_image_grad(int index) {
+        TORCH_CHECK(index >= 0 && index == pending_image_step_, "Missing matching image forward");
+        c10::cuda::CUDAGuard guard(means_.device());
+        const auto& s = sched_[index];
+        const auto& level = levels_[s.level_id];
+        const auto buffers = make_buffers(s.level_id);
+        const int B = s.cam_indices.size();
+        if (!image_grad_.defined()) image_grad_ = at::empty_like(image_rgb_);
+        const auto stream = image_execution_stream();
+        sync_torch_to_main();
+        check_cu(fast_loss_px2_u8_ctrl(&buffers, d_ctrl_, B, level.H, level.W, stream),
+                 "reference_image_gradient");
+        check_cu(instant_unpack_rgb(buffers.dL_dpx2, image_grad_.data_ptr<float>(), B, level.W, level.H,
+                                    stream), "unpack_reference_gradient");
+        sync_main_to_torch();
+        return image_view(image_grad_, s);
+    }
+
+    std::pair<Tensor, Tensor> image_loss(int index, const Tensor& rgb,
+                                         float l1, float l2, float dssim, bool measure) {
+        TORCH_CHECK(index >= 0 && index == pending_image_step_, "Missing matching image forward");
+        c10::cuda::CUDAGuard guard(means_.device());
+        const auto& s = sched_[index];
+        const auto& level = levels_[s.level_id];
+        const int64_t B = s.cam_indices.size(), H = level.H, W = level.W;
+        TORCH_CHECK(rgb.device() == means_.device() && rgb.scalar_type() == at::kFloat
+                    && rgb.sizes() == at::IntArrayRef({B, 3, H, W}), "Expected a matching FP32 RGB image");
+        if (!loss_gradient_.defined()) {
+            loss_gradient_ = at::empty_like(image_rgb_);
+            const auto blocks = ((max_width_ + 27) / 28) * ((max_height_ + 15) / 16) + 1;
+            loss_partials_ = at::empty({kMaxViews * 3 * blocks * 2}, means_.options());
+            loss_values_ = at::zeros({3}, means_.options());
+        }
+        std::array<const uint8_t*, kMaxViews> targets{};
+        for (int i = 0; i < B; ++i) targets[i] = level.targets_u8[s.cam_indices[i]].data_ptr<uint8_t>();
+        const auto stream = c10::cuda::getCurrentCUDAStream().stream();
+        auto gradient = image_view(loss_gradient_, s);
+        check_cu(instant_image_loss(rgb.data_ptr<float>(), targets.data(), rgb.strides().data(),
+                                   gradient.data_ptr<float>(), loss_partials_.data_ptr<float>(),
+                                   measure ? loss_values_.data_ptr<float>() : nullptr,
+                                   B, H, W, l1, l2, dssim, stream), "rolling RGB loss");
+        return {gradient, loss_values_};
+    }
+
+    void backward_step(int index, const Tensor& grad, float view_factor) {
+        TORCH_CHECK(index >= 0 && index == pending_image_step_, "Missing matching image forward");
+        c10::cuda::CUDAGuard guard(means_.device());
+        const auto& s = sched_[index];
+        const auto& level = levels_[s.level_id];
+        const int64_t B = s.cam_indices.size(), H = level.H, W = level.W;
+        TORCH_CHECK(grad.device() == means_.device() && grad.scalar_type() == at::kFloat
+                    && grad.sizes() == at::IntArrayRef({B, 3, H, W}), "Expected a matching FP32 RGB gradient");
+        const auto input = grad.contiguous();
+        // Launch on the allocator's current stream and only pass persistent packed
+        // storage to the captured graph. The FP32 source can be released on return.
+        auto* packed = reinterpret_cast<__half2*>(dL_dpx2_.data_ptr<at::Half>());
+        check_cu(instant_pack_grad(input.data_ptr<float>(), packed, B, W, H, s.grad_scale * view_factor,
+                                  c10::cuda::getCurrentCUDAStream()), "pack_image_grad");
+        sync_torch_to_main();
+        const uint64_t key = uint64_t(s.level_id) | (uint64_t(B) << 3) | (uint64_t(s.sh_deg) << 6)
+            | (uint64_t(s.collect_stats) << 8) | (uint64_t(s.do_ema) << 9) | (uint64_t(s.freq_step) << 10)
+            | (uint64_t(patch_rebind_graphs_ ? 0 : parameter_bank_) << 11)
+            | (uint64_t(adam_active_grid_ && !patch_rebind_graphs_ ? adam_grid_blocks() : 0) << 12);
+        CapturedGraphEntry* hit = nullptr;
+        CapturedGraphEntry* victim = &image_backward_graphs_[0];
+        for (auto& graph : image_backward_graphs_) {
+            if (graph.exec && graph.key == key && graph.grad_scale == s.grad_scale
+                && (!s.freq_step || graph.freq_t_thresh == s.freq_t_thresh)) {
+                hit = &graph;
+                break;
+            }
+            if (!graph.exec || (victim->exec && graph.stamp < victim->stamp)) victim = &graph;
+        }
+        if (!hit) {
+            const auto buffers = make_buffers(s.level_id);
+            victim->destroy();
+            check_cu(cudaStreamBeginCapture(main_stream_, cudaStreamCaptureModeThreadLocal), "image_backward_capture");
+            record_backward(buffers, s.sh_deg, B, W, H, s.collect_stats, s.do_ema, s.freq_step,
+                            1.f / s.grad_scale, s.freq_t_thresh, main_stream_, false);
+            check_cu(cudaStreamEndCapture(main_stream_, &victim->graph), "image_backward_end_capture");
+            if (patch_rebind_graphs_) find_model_nodes(*victim, s.freq_step, false, true);
+            check_cu(cudaGraphInstantiateWithFlags(&victim->exec, victim->graph,
+                                                   cudaGraphInstantiateFlagUseNodePriority), "image_backward_instantiate");
+            victim->key = key;
+            victim->grad_scale = s.grad_scale;
+            victim->freq_t_thresh = s.freq_t_thresh;
+            ++graph_instantiations_;
+            hit = victim;
+        }
+        hit->stamp = ++lru_stamp_;
+        if (patch_rebind_graphs_ && (hit->model_revision != model_revision_
+            || (adam_active_grid_ && hit->adam_blocks != adam_grid_blocks())))
+            refresh_model_nodes(*hit, s.level_id, B);
+        check_cu(cudaGraphLaunch(hit->exec, image_execution_stream()), "image_backward_graph_launch");
+        ++graph_launches_;
+        pending_image_step_ = -1;
+    }
+#endif

@@ -41,6 +41,14 @@ extern "C" int quantized_ranges_and_rank_noclear(const uint64_t*, const int*, in
 extern "C" int fast_latch_capacity_overflow(const lite_raster::fast::SessionBuffers*,
                                               const lite_raster::fast::StepControl*, cudaStream_t);
 
+#ifdef LITE_RASTER_IMAGE_PIPELINE
+extern "C" int instant_unpack_rgb(const __half2*, float*, int, int, int, cudaStream_t);
+extern "C" int instant_pack_grad(const float*, __half2*, int, int, int, float, cudaStream_t);
+
+extern "C" int instant_image_loss(const float*, const uint8_t* const*, const int64_t*, float*, float*, float*,
+                                    int, int, int, float, float, float, cudaStream_t);
+
+#endif
 namespace {
 #ifdef LITE_PARITY_COMPRESSIBLE_TENSORS
 void check_driver(CUresult result, const char* operation) {
@@ -197,6 +205,23 @@ public:
     bool submitting_range_ = false;
     uint64_t lru_stamp_ = 0;
     std::array<CapturedGraphEntry, kGraphSlots> graph_cache_{};
+#ifdef LITE_RASTER_IMAGE_PIPELINE
+    std::array<CapturedGraphEntry, kGraphSlots> image_backward_graphs_{};
+    bool image_forward_ = false;
+    int pending_image_step_ = -1;
+    Tensor image_rgb_, image_grad_;
+    Tensor loss_gradient_, loss_partials_, loss_values_;
+    bool image_deferred_ = false;
+    bool image_projection_control_ = false;
+    cudaStream_t image_torch_stream_ = nullptr;
+    cudaEvent_t ev_bridge_ready_ = nullptr, ev_adjoint_ready_ = nullptr;
+    int* h_image_status_ = nullptr;
+
+#else
+    static constexpr bool image_forward_ = false;
+    static constexpr bool image_deferred_ = false;
+    static constexpr bool image_projection_control_ = false;
+#endif
 
     cudaStream_t main_stream_ = nullptr;
     cudaStream_t side_stream_ = nullptr;
@@ -431,6 +456,9 @@ public:
     }
 
     ~FastRgbSessionImpl() {
+#ifdef LITE_RASTER_IMAGE_PIPELINE
+        if (image_deferred_) cudaStreamSynchronize(image_torch_stream_);
+#endif
 #ifdef LITE_PARITY_COMPRESSIBLE_TENSORS
         // These mapped tensors are outside the Torch CUDA allocator.
         if (main_stream_) cudaStreamSynchronize(main_stream_);
@@ -438,9 +466,17 @@ public:
         if (clear_stream_) cudaStreamSynchronize(clear_stream_);
 #endif
         for (auto& e : graph_cache_) e.destroy();
+#ifdef LITE_RASTER_IMAGE_PIPELINE
+        for (auto& e : image_backward_graphs_) e.destroy();
+#endif
         if (d_ctrl_) cudaFree(d_ctrl_);
         if (h_ctrl_ring_) cudaFreeHost(h_ctrl_ring_);
         if (h_axis_counts_) cudaFreeHost(h_axis_counts_);
+#ifdef LITE_RASTER_IMAGE_PIPELINE
+        if (h_image_status_) cudaFreeHost(h_image_status_);
+        if (ev_bridge_ready_) cudaEventDestroy(ev_bridge_ready_);
+        if (ev_adjoint_ready_) cudaEventDestroy(ev_adjoint_ready_);
+#endif
         if (ev_fwd_done_) cudaEventDestroy(ev_fwd_done_);
         if (ev_plan_done_) cudaEventDestroy(ev_plan_done_);
         if (ev_projection_done_) cudaEventDestroy(ev_projection_done_);
@@ -460,6 +496,9 @@ public:
 
     void clear_graphs() {
         for (auto& e : graph_cache_) e.destroy();
+#ifdef LITE_RASTER_IMAGE_PIPELINE
+        for (auto& e : image_backward_graphs_) e.destroy();
+#endif
     }
 
     void ensure_pair_capacity(int need_pairs) {
@@ -1078,6 +1117,15 @@ public:
         return out;
     }
 
+#ifdef LITE_RASTER_IMAGE_PIPELINE
+    void clear_opacity_moments(int n) {
+        TORCH_CHECK(n >= 0 && n <= n_, "Invalid opacity moment row count");
+        auto* opacity_moments = geom_mv_.data_ptr<int16_t>() + 10LL * moment_stride_;
+        check_cu(cudaMemsetAsync(opacity_moments, 0, size_t(n) * sizeof(int16_t),
+                                 c10::cuda::getCurrentCUDAStream()), "clear_opacity_moments");
+    }
+
+#endif
     void reset_probe_mapping(int n) {
         probe_slots_.narrow(0, 0, n).copy_(at::arange(n, probe_slots_.options()));
         probe_slots_used_ = n;
@@ -1299,6 +1347,35 @@ public:
         return out;
     }
 
+    cudaStream_t image_execution_stream() const {
+#ifdef LITE_RASTER_IMAGE_PIPELINE
+        if (image_deferred_) return image_torch_stream_;
+#endif
+        return main_stream_;
+    }
+
+#ifdef LITE_RASTER_IMAGE_PIPELINE
+    void sync_main_to_torch() {
+        const auto current = c10::cuda::getCurrentCUDAStream().stream();
+        const auto owner = image_execution_stream();
+        if (current == owner) return;
+        if (!ev_bridge_ready_)
+            check_cu(cudaEventCreateWithFlags(&ev_bridge_ready_, cudaEventDisableTiming), "main_to_torch_create");
+        check_cu(cudaEventRecord(ev_bridge_ready_, owner), "main_to_torch_record");
+        check_cu(cudaStreamWaitEvent(current, ev_bridge_ready_, 0), "main_to_torch_wait");
+    }
+
+    void sync_torch_to_main() {
+        const auto current = c10::cuda::getCurrentCUDAStream().stream();
+        const auto owner = image_execution_stream();
+        if (current == owner) return;
+        if (!ev_adjoint_ready_)
+            check_cu(cudaEventCreateWithFlags(&ev_adjoint_ready_, cudaEventDisableTiming), "torch_to_main_create");
+        check_cu(cudaEventRecord(ev_adjoint_ready_, current), "torch_to_main_record");
+        check_cu(cudaStreamWaitEvent(owner, ev_adjoint_ready_, 0), "torch_to_main_wait");
+    }
+
+#else
     void sync_main_to_torch() {
         cudaEvent_t ev;
         check_cu(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "main_to_torch_create");
@@ -1315,8 +1392,9 @@ public:
         check_cu(cudaEventDestroy(ev), "torch_to_main_destroy");
     }
 
+#endif
     void synchronize() {
-        check_cu(cudaStreamSynchronize(main_stream_), "sync_main");
+        check_cu(cudaStreamSynchronize(image_execution_stream()), "sync_main");
     }
 
     std::vector<double> profile_step(int step, int level_id, const std::vector<int>& cam_indices,
@@ -1564,8 +1642,13 @@ public:
 
 }  // namespace
 
+#ifdef LITE_RASTER_IMAGE_PIPELINE
+PYBIND11_MODULE(_lite_raster_fast_session_image, m) {
+    pybind11::class_<FastRgbSessionImpl>(m, "FastRgbSession", pybind11::module_local())
+#else
 PYBIND11_MODULE(_lite_raster_fast_session, m) {
     pybind11::class_<FastRgbSessionImpl>(m, "FastRgbSession")
+#endif
         .def(pybind11::init<int, int, int, int>(),
              pybind11::arg("capacity"), pybind11::arg("max_W"), pybind11::arg("max_H"), pybind11::arg("init_pair_cap") = 2097152)
         .def("warmup", &FastRgbSessionImpl::warmup)
@@ -1605,6 +1688,19 @@ PYBIND11_MODULE(_lite_raster_fast_session, m) {
         .def("load_init", &FastRgbSessionImpl::load_init)
         .def("add_level", &FastRgbSessionImpl::add_level)
         .def("run_step", &FastRgbSessionImpl::run_step, pybind11::call_guard<pybind11::gil_scoped_release>())
+#ifdef LITE_RASTER_IMAGE_PIPELINE
+        .def("forward_step", &FastRgbSessionImpl::forward_step, pybind11::call_guard<pybind11::gil_scoped_release>())
+        .def("backward_step", &FastRgbSessionImpl::backward_step,
+             pybind11::arg("index"), pybind11::arg("grad"), pybind11::arg("view_factor") = 1.f,
+             pybind11::call_guard<pybind11::gil_scoped_release>())
+        .def("configure_image_pipeline", &FastRgbSessionImpl::configure_image_pipeline)
+        .def("check_image_capacity", &FastRgbSessionImpl::check_image_capacity,
+             pybind11::call_guard<pybind11::gil_scoped_release>())
+        .def("image_loss", &FastRgbSessionImpl::image_loss,
+             pybind11::call_guard<pybind11::gil_scoped_release>())
+        .def("reference_image_grad", &FastRgbSessionImpl::reference_image_grad, pybind11::call_guard<pybind11::gil_scoped_release>())
+        .def("clear_opacity_moments", &FastRgbSessionImpl::clear_opacity_moments)
+#endif
         .def("clear_schedule", &FastRgbSessionImpl::clear_schedule)
         .def("push_schedule_step", &FastRgbSessionImpl::push_schedule_step)
         .def("run_range", &FastRgbSessionImpl::run_range, pybind11::call_guard<pybind11::gil_scoped_release>())
