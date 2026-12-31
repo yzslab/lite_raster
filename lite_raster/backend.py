@@ -39,6 +39,17 @@ class BucketArgs(ct.Structure):
                 ("rows", ct.c_int), ("order", P), ("state_exponents", P), ("counter", P), ("wide_suffix", P)]
 
 
+class DensityTransfer(ct.Structure):
+    _fields_ = [("old", P), ("child", P), ("out", P), ("clear_children", ct.c_bool)]
+
+
+class ProjectionWindow(ct.Structure):
+    _fields_ = [(name, P) for name in ("active", "absolute", "scale", "magnitude", "views",
+                                       "first", "second", "samples")] + [
+        ("loss_inverse", ct.c_double), ("moment_inverse", ct.c_double),
+    ]
+
+
 class ProjectionStep(ct.Structure):
     _fields_ = [("groups", AdamGroup * 4)] + [
         (name, P) for name in ("ids", "alpha", "length", "opacity", "d_opacity", "d_scale")
@@ -69,11 +80,23 @@ def library(source, cc, channels=0, flags=0, variant=(), *, tile=DEFAULT_TILE, f
         lib.launch_reproducible.argtypes = [ct.POINTER(Args), P, P, P, ct.c_int, P]
     elif source in RASTER_LIBRARIES:
         lib.launch.argtypes = [ct.POINTER(Args), P, ct.c_bool]
+        if source in ("raster", "chunk_backward") and channels == 3 and not flags and tile == DEFAULT_TILE:
+            lib.chunk_rgb_ordered.argtypes = [ct.POINTER(Args), P, ct.c_int, P]
+            if source == "raster":
+                lib.chunk_rgb_tile_order.argtypes = [P, P, ct.c_int, ct.c_int, P]
     elif source in BUCKET_LIBRARIES:
         lib.bucket_launch.argtypes = [ct.POINTER(BucketArgs), P, ct.c_bool]
+    elif source == "density_rows":
+        lib.density_morton_keys.argtypes = lib.density_morton_parents.argtypes = [P] * 3 + [ct.c_int] * 2 + [P] * 3
+        lib.density_gather_fields.argtypes = [ct.POINTER(DensityTransfer), ct.c_int, P, P] + [ct.c_int] * 4 + [P]
     elif source == "fused_projection":
         lib.projection.argtypes = [ct.POINTER(ProjectionArgs), ct.c_int, P, ct.c_bool]
+        lib.projection_smg_window.argtypes = [ct.POINTER(ProjectionArgs), ct.POINTER(ProjectionWindow), P]
         lib.projection_adam.argtypes = [*lib.projection.argtypes, ct.POINTER(ProjectionStep)]
+        lib.dense_projection_vjp.argtypes = [ct.POINTER(ProjectionArgs)] + [P] * 5
+        lib.dense_projection_exact_vjp.argtypes = [ct.POINTER(ProjectionArgs)] + [P] * 4 + [ct.c_uint, P]
+    elif source == "dense_sh":
+        lib.add_sh_rest.argtypes = [ct.POINTER(P)] + [ct.c_int] * 4 + [P]
     elif source == "intersections":
         lib.intersect_tiles.argtypes = [ct.POINTER(TilePairs), ct.c_int, P, P, P, P, P, P]
         lib.sort_pairs.argtypes = [P, ct.POINTER(ct.c_size_t), P, P, P, P, ct.c_int, ct.c_int,
@@ -103,6 +126,7 @@ def library(source, cc, channels=0, flags=0, variant=(), *, tile=DEFAULT_TILE, f
         lib.sh32_convert.argtypes = [P] * 5 + [ct.c_int] * 2 + [ct.c_uint32] + [ct.c_bool] * 3 + [P]
         lib.sh32_colors.argtypes = [ct.POINTER(P), P] + [ct.c_int] * 5 + [P]
         lib.sh32_step.argtypes = [ct.POINTER(P), P, P, ct.POINTER(AdamGroup)] + [ct.c_int] * 5 + [ct.c_bool, P]
+        lib.sh32_gather_refinement.argtypes = [P] * 6 + [ct.c_int] * 2 + [ct.c_uint32, ct.c_bool, P]
     elif source == "planar_adam_ops":
         lib.planar_adam_update.argtypes = [P] * 6 + [ct.c_int] * 3 + [ct.c_float] * 5 + [ct.c_uint32, ct.c_bool, P]
         lib.planar_adam_update_aligned.argtypes = [P] * 5 + [ct.c_int] * 4 + [ct.c_float] * 5 + [ct.c_uint32, ct.c_bool, P]

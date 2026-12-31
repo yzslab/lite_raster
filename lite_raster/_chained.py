@@ -9,11 +9,18 @@ from .intersections import _opacity
 
 
 @functools.lru_cache(None)
-def _extension(cc, opacity_aware_radius=False):
-    projection = compiled_path("fused_projection", cc, variant=("opacity_aware",) if opacity_aware_radius else ())
+def _extension(cc, opacity_aware_radius=False, cluster=0):
+    variant = ("opacity_aware",) if opacity_aware_radius else ()
+    projection = compiled_path("fused_projection", cc, variant=variant)
     intersections = compiled_path("intersections", cc)
-    return host_extension("project_encode", cc, (projection, intersections),
-                          ("projection_api.h", "packed_sort_host.h", "two_stage_sort_host.h"))
+    libraries = projection, intersections
+    defines = ()
+    if cluster:
+        libraries += (compiled_path("cluster_bounds_cached", cc, flags=cluster, variant=variant),)
+        defines = (f"-DLITE_RASTER_CACHED_CLUSTER={cluster}",)
+    return host_extension("project_encode", cc, libraries,
+                          ("projection_api.h", "packed_sort_host.h", "two_stage_sort_host.h",
+                           "project_encode_front.h", "pending_sort_host.h"), defines)
 
 
 def sort_option(implementation):

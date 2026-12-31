@@ -16,7 +16,7 @@ def _extension(cc):
     nvcc = _compiler()
     libraries = tuple(compiled_path(source, cc, nvcc=nvcc) for source in
                       ("px2_autograd_forward", "px2_autograd_backward", "px2_bridge_io"))
-    return host_extension("px2_raster_host", cc, libraries, ("px2_bridge.h", "px2_common.cuh"),
+    return host_extension("px2_raster_host", cc, libraries, ("px2_raster_host.h", "px2_bridge.h", "px2_common.cuh"),
                           defines=("-DLITE_RASTER_PX2_AUTOGRAD",), source_dir=SHARED_CSRC, nvcc=nvcc)
 
 

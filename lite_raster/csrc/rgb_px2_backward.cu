@@ -11,7 +11,7 @@
 #include <cuda_pipeline.h>
 #include <cuda_runtime.h>
 #include <type_traits>
-#include "px2_common.cuh"
+#include "px2_w2.cuh"
 
 namespace lite_raster {
 namespace px2 {
@@ -162,6 +162,7 @@ __device__ __forceinline__ __half2 rgb_dot(const __half2 c[3], const __half2 dlp
 struct ColSums {
     __half2 grad_c[3];
     __half2 w0, w1, w2;
+    __half2 weighted[4];
     __half2 s_ax, s_ay;
     uint32_t maxt_hit;
 };
@@ -254,6 +255,7 @@ __device__ __forceinline__ void eval_pair(
     const __half2 d_ln = __hmul2(w, delta);
 #endif
 
+    sums.weighted[P] = d_ln;
     const __half2 rows = __floats2half2_rn(float(2 * P), float(2 * P + 1));
     const __half2 rows2 = __floats2half2_rn(float(4 * P * P), float((2 * P + 1) * (2 * P + 1)));
     if constexpr (InitializeGradients) {
@@ -364,10 +366,27 @@ __device__ __forceinline__ void reduce_and_scatter(
     // 3 Tensor Core MMA instructions reduce all 16 columns for BOTH half-warps simultaneously!
     const float4 d1 = mma_16x8x16(sums.grad_c[0], sums.grad_c[1], sums.w0, sums.w1, cfg.color_w, cfg.moment_w);
     const float4 d2 = mma_16x8x8(sums.w0, sums.w1, cfg.quad_w);
-    const float4 d3 = mma_16x8x8(sums.w2, sums.grad_c[2], cfg.quad_w);
+    __half2 w2 = sums.w2;
+    const bool repair = !w2_is_finite(w2);
+    float4 d3;
+    float P0;
+    if (__any_sync(kFullMask, repair)) {
+        // Repair only overflowing halfwords. Sum their scaled contribution
+        // separately so the other halfword and the color reduction keep their scale.
+        unsigned scaled = 0u;
+        unsigned upstream = 0u;
+        if (repair) w2 = w2_repair<kFirstPairInitializesGradients>(sums.weighted, w2, scaled, upstream);
+        const __half2 zero = __float2half2_rn(0.f);
+        d3 = mma_16x8x8(w2_select(scaled, zero, w2), sums.grad_c[2], cfg.quad_w);
+        const __half2 rescaled = w2_select(scaled, w2, zero);
+        P0 = d3.y + mma_16x8x8(rescaled, zero, cfg.quad_w).y * 0x1p7f;
+    } else {
+        d3 = mma_16x8x8(w2, sums.grad_c[2], cfg.quad_w);
+        P0 = d3.y;
+    }
 
     const float G0 = d1.x, G1 = d1.y, H0 = d1.z, H1 = d1.w;
-    const float G2 = d2.x, P0 = d3.y;
+    const float G2 = d2.x;
     const float U = fmaf(dy0, G0, -H0);
     const float V = fmaf(dx, G0, G1);
     const float mean_x = fmaf(conic.x, V, conic.y * U);
@@ -891,6 +910,7 @@ void rgb_px2_backward_kernel(Px2BackwardArgs a) {
             }
 
             ColSums sums;
+            sums.weighted[0] = sums.weighted[1] = sums.weighted[2] = sums.weighted[3] = h_zero;
             if constexpr (!kFirstPairInitializesGradients) {
                 sums.grad_c[0] = sums.grad_c[1] = sums.grad_c[2] = h_zero;
                 sums.w0 = sums.w1 = sums.w2 = h_zero;

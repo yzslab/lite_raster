@@ -85,15 +85,13 @@ __device__ float3 load_values(const ValuePlane &plane, uint32_t exponents, int l
 }
 
 __device__ void store_values(ValuePlane &plane, uint32_t &exponents, float3 rgb, int row, int coefficient,
-                             unsigned seed, bool valid, bool updated) {
+                             unsigned seed, bool valid, bool updated, uint32_t before) {
     const int lane = row % group_size;
     int r = storage_exponent(rgb.x, 6, 0x7e0000);
     int g = storage_exponent(rgb.y, 6, 0x7e0000);
     int b = storage_exponent(rgb.z, 6, 0x7e0000);
     const uint32_t scales = byte_at(r, 0) | byte_at(g, 1) | byte_at(b, 2);
-    // Read the old shared exponent before lane 0 can replace it.
-    const bool write_row = valid && (updated || scales != exponents);
-    __syncwarp();
+    const bool write_row = valid && (updated || scales != before);
     if (lane == 0) exponents = scales;
     if (write_row) {
         const int stream = 3 * coefficient;
@@ -124,15 +122,14 @@ __device__ float round_root(float scaled, float noise) {
 }
 
 __device__ void store_moments(uint32_t &word, uint32_t &exponents, float4 moments, int row, int coefficient,
-                              unsigned seed, bool valid, bool updated) {
+                              unsigned seed, bool valid, bool updated, uint32_t before) {
     const int lane = row % group_size;
     const int r = storage_exponent(moments.x, 8, 0x600000);
     const int g = storage_exponent(moments.y, 8, 0x600000);
     const int b = storage_exponent(moments.z, 8, 0x600000);
     const int v = storage_exponent(moments.w, 8, 0x600000);
     const uint32_t scales = byte_at(r, 0) | byte_at(g, 1) | byte_at(b, 2) | byte_at(v, 3);
-    const bool write_row = valid && (updated || scales != exponents);
-    __syncwarp();
+    const bool write_row = valid && (updated || scales != before);
     if (lane == 0) exponents = scales;
     if (write_row) {
         const float root = round_root(moments.w * power_of_two(-v), uniform(seed, row, coefficient + 128));
@@ -196,8 +193,8 @@ __global__ void convert(Records records, float *parameter, float *first, float *
                     moments.w = sqrtf(fmaxf(variance, 0.f));
                 }
             }
-            store_values(values_plane, values_exp, rgb, row, k, seed, valid, true);
-            store_moments(moments_word, moments_exp, moments, row, k, seed, valid, true);
+            store_values(values_plane, values_exp, rgb, row, k, seed, valid, true, 0u);
+            store_moments(moments_word, moments_exp, moments, row, k, seed, valid, true, 0u);
         } else if (valid) {
             const float3 rgb = load_values(values_plane, values_exp, lane);
             dense[i] = rgb.x;
@@ -366,15 +363,18 @@ __global__ void block_step(TrainArgs args) {
         auto &values_exp = records.value_exponent(values, k);
         auto &moments_word = moments_group[k * group_size + lane];
         auto &moments_exp = records.moment_exponent(moments_group, k);
+        // The warp exponent reduction consumes the decoded values before
+        // lane zero publishes a replacement exponent in the store routines.
+        const uint32_t values_before = values_exp, moments_before = moments_exp;
         float3 old{};
         float4 moments{};
         if (valid) {
-            moments = load_moments(moments_word, moments_exp);
+            moments = load_moments(moments_word, moments_before);
             if constexpr (Direction) {
                 old = hit ? make_float3(value[3*k], value[3*k+1], value[3*k+2])
-                    : load_values(values_plane, values_exp, lane);
+                    : load_values(values_plane, values_before, lane);
             } else {
-                old = load_values(values_plane, values_exp, lane);
+                old = load_values(values_plane, values_before, lane);
             }
         }
         if (hit) {
@@ -390,8 +390,8 @@ __global__ void block_step(TrainArgs args) {
             old.y += rate * moments.y;
             old.z += rate * moments.z;
         }
-        store_values(values_plane, values_exp, old, row, k, args.rest.seed, valid, hit);
-        store_moments(moments_word, moments_exp, moments, row, k, args.rest.seed, valid, hit);
+        store_values(values_plane, values_exp, old, row, k, args.rest.seed, valid, hit, values_before);
+        store_moments(moments_word, moments_exp, moments, row, k, args.rest.seed, valid, hit, moments_before);
     }
 }
 
@@ -459,5 +459,58 @@ extern "C" int sh32_step(void **p, void *values, void *moments, const lite_raste
         default: return cudaErrorInvalidValue;
     }
 #undef SH
+    return cudaGetLastError();
+}
+
+namespace {
+template<bool BF16>
+__global__ void gather_refinement(Records old, Records out, const int64_t *parents, const int64_t *slots,
+                               unsigned seed) {
+    const int lane = threadIdx.x % group_size, warp_id = threadIdx.x / group_size;
+    const int first = blockIdx.x * group_size, row = first + lane;
+    const bool valid = row < out.rows;
+    const int parent = valid ? parents[row] : 0;
+    const bool keep_moments = valid && slots[row] < 0;
+    auto *old_values = old.value_group(parent);
+    auto *old_moments = old.moment_group(parent);
+    auto *out_values = out.value_group(first);
+    auto *out_moments = out.moment_group(first);
+    for (int k = warp_id; k < out.capacity; k += blockDim.x / group_size) {
+        float3 value{};
+        float4 moments{};
+        if (valid) {
+            value = load_values(old.value_plane(old_values, k), old.value_exponent(old_values, k), parent % group_size);
+            // The dense path decodes into the parameter's public BF16 dtype before moving rows.
+            if constexpr (BF16) {
+                value.x = __bfloat162float(__float2bfloat16_rn(value.x));
+                value.y = __bfloat162float(__float2bfloat16_rn(value.y));
+                value.z = __bfloat162float(__float2bfloat16_rn(value.z));
+            }
+        }
+        if (keep_moments) {
+            moments = load_moments(old_moments[k * group_size + parent % group_size],
+                                   old.moment_exponent(old_moments, k));
+            const float v = moments.w * moments.w;
+            // Match convert's decode to three elements and encode's mean and root.
+            moments.w = sqrtf(fmaxf((v + v + v) * (1.f / 3.f), 0.f));
+        }
+        store_values(out.value_plane(out_values, k), out.value_exponent(out_values, k),
+                     value, row, k, seed, valid, true, 0u);
+        store_moments(out_moments[k * group_size + lane], out.moment_exponent(out_moments, k),
+                      moments, row, k, seed, valid, true, 0u);
+    }
+}
+}
+
+extern "C" int sh32_gather_refinement(const uint8_t *old_values, const uint32_t *old_moments,
+                               uint8_t *out_values, uint32_t *out_moments, const int64_t *parents,
+                               const int64_t *slots, int rows, int capacity, unsigned seed,
+                               bool bf16, cudaStream_t stream) {
+    if (!rows) return cudaSuccess;
+    Records old{const_cast<uint8_t *>(old_values), const_cast<uint32_t *>(old_moments), capacity, 0};
+    Records out{out_values, out_moments, capacity, rows};
+    const int grid = (rows - 1) / group_size + 1;
+    if (bf16) gather_refinement<true><<<grid, 128, 0, stream>>>(old, out, parents, slots, seed);
+    else gather_refinement<false><<<grid, 128, 0, stream>>>(old, out, parents, slots, seed);
     return cudaGetLastError();
 }

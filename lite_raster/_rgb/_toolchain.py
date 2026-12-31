@@ -29,9 +29,9 @@ _HEADERS = {
                         SHARED_CSRC / "px2_common.cuh", SHARED_CSRC / "pinhole.cuh"),
     "rgb_px2_forward": (SHARED_CSRC / "px2_common.cuh",),
     "px2_autograd_forward": (SHARED_CSRC / "px2_common.cuh",),
-    "px2_autograd_backward": (SHARED_CSRC / "px2_common.cuh",),
+    "px2_autograd_backward": (SHARED_CSRC / "px2_common.cuh", SHARED_CSRC / "px2_w2.cuh"),
     "px2_bridge_io": (SHARED_CSRC / "px2_common.cuh", SHARED_CSRC / "px2_bridge.h"),
-    "rgb_px2_backward": (SHARED_CSRC / "px2_common.cuh",),
+    "rgb_px2_backward": (SHARED_CSRC / "px2_common.cuh", SHARED_CSRC / "px2_w2.cuh"),
     "fast_rgb_kernels": (SHARED_CSRC / "pinhole.cuh", SHARED_CSRC / "tile_intersections.cuh") + (SHARED_CSRC / "planar_adam.cuh", SHARED_CSRC / "grouped_geometry_adam.cuh") + (SHARED_CSRC / "large_splat_walk.cuh", SHARED_CSRC / "px2_common.cuh") + tuple(
         HERE / name for name in (
             "projection_api.h",
@@ -45,7 +45,7 @@ _HEADERS = {
 _CUDA_OPTIONS = {
     "eager_frequency": ("-I" + str(SHARED_CSRC),),
     "px2_autograd_forward": ("-DLITE_RASTER_PX2_AUTOGRAD",),
-    "px2_autograd_backward": ("-DLITE_RASTER_PX2_AUTOGRAD",),
+    "px2_autograd_backward": ("-DLITE_RASTER_PX2_AUTOGRAD", "-DLITE_PARITY_BACKWARD_SHARED_HALF_INPUTS"),
     "px2_bridge_io": ("-DLITE_RASTER_PX2_AUTOGRAD",),
     "intersections": (
         "-DLITE_PARITY_MATCH_TIE_RANK",

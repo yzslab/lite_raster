@@ -10,3 +10,5 @@ int pack_adjoint(const float* rgb, const float* alpha, const float* maximum, __h
                  __half2* alpha_packed, float* inverse_scale, int cameras, int width, int height, cudaStream_t stream);
 
 }  // namespace lite_raster::px2
+
+extern "C" int px2_sort_training_tiles(const uint2*, uint32_t*, int, cudaStream_t);

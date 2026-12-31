@@ -486,7 +486,14 @@ __device__ __forceinline__ void flush_maps(Args &a, Replay &r, const typename Re
 }
 
 template<bool Abs>
-__global__ void backward(BucketArgs data, int tasks, int tw, int th) {
+__global__
+// Match the RGB + Expected + Hard + Normal + Rade replay tested with 16x16
+// tiles and 128-entry buckets. Four resident blocks improve this replay's throughput.
+#if CHANNELS == 3 && (FLAGS & (4 | 2 | 16 | 32)) == (4 | 2 | 16 | 32) && \
+    LR_TILE_W == 16 && LR_TILE_H == 16 && BUCKET_SIZE == 128
+__launch_bounds__(128, 4)
+#endif
+void backward(BucketArgs data, int tasks, int tw, int th) {
     using Replay = MapReplay<D, AdjointFlags, Abs, Moments, MaxT, Weight,
                              Wide ? Warps * PixelsPerLane * 32 : PixelsPerLane, true, true>;
     typename Replay::Pixels private_pixels;

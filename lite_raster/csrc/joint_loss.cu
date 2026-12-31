@@ -15,39 +15,62 @@ __constant__ float gaussian[11] = {
     .036000773310661316f, .0075987582094967365f, .001028380123898387f
 };
 #endif
-constexpr int Tile = 16, Shared = Tile + 2 * Radius;
+constexpr int Tile = 16;
+#ifdef LITE_RASTER_SSIM3
+constexpr int TilesPerBlock = 1;
+#else
+constexpr int TilesPerBlock = 2;
+#endif
+constexpr int Height = TilesPerBlock * Tile;
+constexpr int HaloWidth = Tile + 2 * Radius;
+constexpr int HaloHeight = Height + 2 * Radius;
+constexpr int Threads = Tile * Tile;
 
-// One block per channel and output tile. Out-of-image samples, including
-// derivatives outside the loss image, are zero for "same" padding.
+// Adjacent vertical tiles share input and derivative halos. The output
+// reduction for each 16-by-16 tile keeps its original thread layout.
 template <int N>
-__device__ void load_tile(float (&tile)[Shared][Shared][N], const float *const (&src)[N], int h, int w, float scale = 1.f) {
-    for (int y = threadIdx.y; y < Shared; y += Tile) {
-        int gy = int(blockIdx.y) * Tile + y - Radius;
-        for (int x = threadIdx.x; x < Shared; x += Tile) {
-            int gx = int(blockIdx.x) * Tile + x - Radius;
-            int index = (blockIdx.z * h + gy) * w + gx;
-            bool inside = gx >= 0 && gx < w && gy >= 0 && gy < h;
+__device__ void load_tile(float (&tile)[HaloHeight][HaloWidth][N], const float *const (&src)[N],
+                          int h, int w, float scale = 1.f) {
+    if constexpr (TilesPerBlock == 1) {
+        for (int y = threadIdx.y; y < HaloHeight; y += Tile) {
+            const int gy = int(blockIdx.y) * Tile + y - Radius;
+            for (int x = threadIdx.x; x < HaloWidth; x += Tile) {
+                const int gx = int(blockIdx.x) * Tile + x - Radius;
+                const int index = (blockIdx.z * h + gy) * w + gx;
+                const bool inside = gx >= 0 && gx < w && gy >= 0 && gy < h;
 #pragma unroll
-            for (int i = 0; i < N; ++i)
-                tile[y][x][i] = inside ? src[i][index] * scale : 0.f;
+                for (int j = 0; j < N; ++j)
+                    tile[y][x][j] = inside ? src[j][index] * scale : 0.f;
+            }
+        }
+    } else {
+        const int tid = threadIdx.y * Tile + threadIdx.x;
+        for (int i = tid; i < HaloHeight * HaloWidth; i += Threads) {
+            const int y = i / HaloWidth, x = i % HaloWidth;
+            const int gy = int(blockIdx.y) * Height + y - Radius;
+            const int gx = int(blockIdx.x) * Tile + x - Radius;
+            const bool inside = unsigned(gx) < unsigned(w) && unsigned(gy) < unsigned(h);
+            const int index = (blockIdx.z * h + gy) * w + gx;
+#pragma unroll
+            for (int j = 0; j < N; ++j)
+                tile[y][x][j] = inside ? src[j][index] * scale : 0.f;
         }
     }
     __syncthreads();
 }
 
 template <int N>
-__device__ void vertical(const float (&rows)[Shared][Tile][N], float (&result)[N]) {
+__device__ void vertical(const float (&rows)[HaloHeight][Tile][N], int y, float (&result)[N]) {
+    y += Radius;
 #pragma unroll
     for (int d = 1; d <= Radius; ++d) {
 #pragma unroll
-        for (int j = 0; j < N; ++j) {
-            const int y = threadIdx.y + Radius;
+        for (int j = 0; j < N; ++j)
             result[j] += (rows[y-d][threadIdx.x][j] + rows[y+d][threadIdx.x][j]) * gaussian[Radius-d];
-        }
     }
 #pragma unroll
     for (int j = 0; j < N; ++j)
-        result[j] += rows[threadIdx.y + Radius][threadIdx.x][j] * gaussian[Radius];
+        result[j] += rows[y][threadIdx.x][j] * gaussian[Radius];
 }
 
 __device__ float2 block_sum(float2 value, int tid) {
@@ -97,11 +120,11 @@ __device__ float4 ssim_derivative(const float (&v)[5]) {
 __global__ void image_statistics(const float *image, const float *target, int h, int w,
                                   float *d_mean, float *d_square, float *d_product, float2 *sums, float *errors,
                                   float lambda_l2) {
-    __shared__ float tile[Shared][Shared][2];
-    __shared__ float rows[Shared][Tile][5];
+    __shared__ float tile[HaloHeight][HaloWidth][2];
+    __shared__ float rows[HaloHeight][Tile][5];
     const float *const images[] = {image, target};
     load_tile(tile, images, h, w);
-    for (int y = threadIdx.y; y < Shared; y += Tile) {
+    for (int y = threadIdx.y; y < HaloHeight; y += Tile) {
         float horizontal[5] = {};
 #pragma unroll
         for (int d = 1; d <= Radius; ++d) {
@@ -118,22 +141,31 @@ __global__ void image_statistics(const float *image, const float *target, int h,
         for (int j = 0; j < 5; ++j) rows[y][threadIdx.x][j] = horizontal[j] + center[j] * gaussian[Radius];
     }
     __syncthreads();
-    int x = blockIdx.x * Tile + threadIdx.x, y = blockIdx.y * Tile + threadIdx.y;
-    float2 stats = {};
-    if (x < w && y < h) {
-        float v[5] = {};
-        vertical(rows, v);
-        const auto local = ssim_derivative(v);
-        const int index = (blockIdx.z * h + y) * w + x;
-        stats = {pixel_error<rgb_loss>(image[index], target[index], lambda_l2), local.w};
-        if (errors) errors[index] = stats.x;
-        d_mean[index] = local.x;
-        d_square[index] = local.y;
-        d_product[index] = local.z;
-    }
+    const int x = blockIdx.x * Tile + threadIdx.x;
     const int tid = threadIdx.y * Tile + threadIdx.x;
-    stats = block_sum(stats, tid);
-    if (tid == 0) sums[(blockIdx.z * gridDim.y + blockIdx.y) * gridDim.x + blockIdx.x] = stats;
+    const int tiles_y = (h + Tile - 1) / Tile;
+#pragma unroll
+    for (int half = 0; half < TilesPerBlock; ++half) {
+        const int local_y = threadIdx.y + half * Tile;
+        const int y = blockIdx.y * Height + local_y;
+        float2 stats = {};
+        if (x < w && y < h) {
+            float v[5] = {};
+            vertical(rows, local_y, v);
+            const auto local = ssim_derivative(v);
+            const int index = (blockIdx.z * h + y) * w + x;
+            stats = {pixel_error<rgb_loss>(image[index], target[index], lambda_l2), local.w};
+            if (errors) errors[index] = stats.x;
+            d_mean[index] = local.x;
+            d_square[index] = local.y;
+            d_product[index] = local.z;
+        }
+        stats = block_sum(stats, tid);
+        const int tile_y = blockIdx.y * TilesPerBlock + half;
+        if (tid == 0 && tile_y < tiles_y)
+            sums[(blockIdx.z * tiles_y + tile_y) * gridDim.x + blockIdx.x] = stats;
+        if (half + 1 < TilesPerBlock) __syncthreads();  // Finish reading the reduction scratch.
+    }
 }
 
 __global__ void finish_mean(const float2 *sums, int count, int pixels, float weight,
@@ -157,15 +189,15 @@ __global__ void image_gradient(const float *image, const float *target, int h, i
                                const float *g_loss, const float *g_rgb, const float *g_ssim,
                                float weight, float lambda_l2, float *gradient, const float *g_errors,
                                float grad_scale = 1.f, float *inverse_scale = nullptr) {
-    __shared__ float tile[Shared][Shared][3];
-    __shared__ float rows[Shared][Tile][3];
+    __shared__ float tile[HaloHeight][HaloWidth][3];
+    __shared__ float rows[HaloHeight][Tile][3];
     const float *const derivatives[] = {d_mean, d_square, d_product};
     const float chain = g_loss ? *g_loss : 0.f;
     const int count = gridDim.z * h * w;
     const float wl = ((1.f - weight) * chain + (g_rgb ? *g_rgb : 0.f)) / count;
     const float ws = (-weight * chain + (g_ssim ? *g_ssim : 0.f)) / count;
     load_tile(tile, derivatives, h, w, ws);
-    for (int y = threadIdx.y; y < Shared; y += Tile) {
+    for (int y = threadIdx.y; y < HaloHeight; y += Tile) {
         float horizontal[3] = {};
 #pragma unroll
         for (int d = 1; d <= Radius; ++d) {
@@ -179,27 +211,40 @@ __global__ void image_gradient(const float *image, const float *target, int h, i
             rows[y][threadIdx.x][j] = horizontal[j] + tile[y][threadIdx.x + Radius][j] * gaussian[Radius];
     }
     __syncthreads();
-    int x = blockIdx.x * Tile + threadIdx.x, y = blockIdx.y * Tile + threadIdx.y;
-    float value = 0.f;
-    if (x < w && y < h) {
-        float deriv[3] = {};
-        vertical(rows, deriv);
-        const int i = (blockIdx.z * h + y) * w + x;
-        const float a = image[i], b = target[i];
-        const float rgb_grad = pixel_error_grad<rgb_loss>(a, b, lambda_l2);
-        value = (deriv[0] + 2.f*a*deriv[1] + b*deriv[2]) + wl * rgb_grad
-              + (g_errors ? g_errors[i] * rgb_grad : 0.f);
-        if constexpr (!Packed) gradient[i] = value;
+    const int x = blockIdx.x * Tile + threadIdx.x;
+#pragma unroll
+    for (int half = 0; half < TilesPerBlock; ++half) {
+        const int local_y = threadIdx.y + half * Tile;
+        const int y = blockIdx.y * Height + local_y;
+        float value = 0.f;
+        if (x < w && y < h) {
+            float deriv[3] = {};
+            vertical(rows, local_y, deriv);
+            const int i = (blockIdx.z * h + y) * w + x;
+            const float a = image[i], b = target[i];
+            const float rgb_grad = pixel_error_grad<rgb_loss>(a, b, lambda_l2);
+            const float weighted = (deriv[0] + 2.f*a*deriv[1] + b*deriv[2]) + wl * rgb_grad;
+            if constexpr (TilesPerBlock == 2) {
+                // Match the rounding of the original 11x11 error-map adjoint.
+                value = __fadd_rn(weighted, g_errors ? __fmul_rn(g_errors[i], rgb_grad) : 0.f);
+            } else {
+                value = weighted + (g_errors ? g_errors[i] * rgb_grad : 0.f);
+            }
+            if constexpr (!Packed) gradient[i] = value;
+        }
+        if constexpr (Packed) {
+            // A warp spans two 16-pixel rows. The upper row packs both values.
+            static_assert(Tile == 16);
+            const float second = __shfl_down_sync(0xffffffff, value, Tile);
+            if (x < w && y < h && !(y & 1)) {
+                const int pair = (blockIdx.z * ((h + 1) / 2) + y / 2) * w + x;
+                reinterpret_cast<__half2*>(gradient)[pair] = __floats2half2_rn(value * grad_scale, second * grad_scale);
+            }
+        }
     }
     if constexpr (Packed) {
-        // A warp spans two 16-pixel rows. The upper row packs both values.
-        static_assert(Tile == 16);
-        const float second = __shfl_down_sync(0xffffffff, value, Tile);
-        if (x < w && y < h && !(y & 1)) {
-            const int pair = (blockIdx.z * ((h + 1) / 2) + y / 2) * w + x;
-            reinterpret_cast<__half2*>(gradient)[pair] = __floats2half2_rn(value * grad_scale, second * grad_scale);
-        }
-        if (!x && !y && !blockIdx.z) *inverse_scale = 1.f / grad_scale;
+        if (!blockIdx.x && !blockIdx.y && !blockIdx.z && !threadIdx.x && !threadIdx.y)
+            *inverse_scale = 1.f / grad_scale;
     }
 }
 #ifdef LITE_RASTER_SSIM3
@@ -290,7 +335,7 @@ __global__ void image_loss_px2(const float *image, const float *target, int h, i
 
 extern "C" int joint_loss(float **p, int h, int w, int channels, float weight, float lambda_l2,
                           bool backward, cudaStream_t stream) {
-    const dim3 block(Tile, Tile), grid((w + Tile - 1) / Tile, (h + Tile - 1) / Tile, channels);
+    const dim3 block(Tile, Tile), grid((w + Tile - 1) / Tile, (h + Height - 1) / Height, channels);
     if (backward) {
         image_gradient<><<<grid, block, 0, stream>>>(p[0], p[1], h, w, p[2], p[3], p[4], p[5], p[6], p[7],
                                                     weight, lambda_l2, p[8], p[9]);
@@ -298,7 +343,8 @@ extern "C" int joint_loss(float **p, int h, int w, int channels, float weight, f
         auto *tiles = reinterpret_cast<float2 *>(p[5]);
         image_statistics<<<grid, block, 0, stream>>>(p[0], p[1], h, w, p[2], p[3], p[4], tiles, p[9], lambda_l2);
         if (auto err = cudaGetLastError()) return err;
-        finish_mean<<<1, 256, 0, stream>>>(tiles, grid.x * grid.y * channels, h*w*channels, weight, p[6], p[7], p[8]);
+        const int count = grid.x * ((h + Tile - 1) / Tile) * channels;
+        finish_mean<<<1, Threads, 0, stream>>>(tiles, count, h*w*channels, weight, p[6], p[7], p[8]);
     }
     return cudaGetLastError();
 }
@@ -306,7 +352,7 @@ extern "C" int joint_loss(float **p, int h, int w, int channels, float weight, f
 
 extern "C" int joint_loss_px2_adjoint(float **p, int h, int w, int channels, float weight, float lambda_l2,
                                       float grad_scale, cudaStream_t stream) {
-    const dim3 block(Tile,Tile), grid((w + Tile - 1) / Tile, (h + Tile - 1) / Tile, channels);
+    const dim3 block(Tile,Tile), grid((w + Tile - 1) / Tile, (h + Height - 1) / Height, channels);
     image_gradient<true><<<grid,block,0,stream>>>(p[0],p[1],h,w,p[2],p[3],p[4],p[5],nullptr,nullptr,
                                                   weight,lambda_l2,p[6],nullptr,grad_scale,p[7]);
     return cudaGetLastError();

@@ -18,6 +18,27 @@ constexpr int ImageFlags = FLAGS & ~(MaxTransmittance | BlendWeight);
 
 #include "raster_replay.cuh"
 
+template<int N, int Delta>
+__device__ __forceinline__ float reduce_moment_fields(const float (&values)[N], int lane) {
+    if constexpr (Delta == 1) {
+        static_assert(N == 1);
+        const float other = __shfl_xor_sync(All, values[0], 1);
+        return lane & 1 ? __fadd_rn(other, values[0]) : __fadd_rn(values[0], other);
+    } else {
+        const bool upper = (lane & Delta) != 0;
+        float merged[N / 2];
+        #pragma unroll
+        for (int j = 0; j < N / 2; ++j) {
+            const float own = upper ? values[j + N / 2] : values[j];
+            const float sent = upper ? values[j] : values[j + N / 2];
+            const float other = __shfl_xor_sync(All, sent, Delta);
+            // Match the existing shfl_down tree, including its operand order.
+            merged[j] = upper ? __fadd_rn(other, own) : __fadd_rn(own, other);
+        }
+        return reduce_moment_fields<N / 2, Delta / 2>(merged, lane);
+    }
+}
+
 #ifdef LITE_RASTER_REPRODUCIBLE
 struct Reduction {
     const int *slots;
@@ -85,7 +106,18 @@ template <bool Abs, bool Moments, bool MaxT, bool Weight> struct RgbReplay {
     // terms hold the actual center gradient, reused for both output buffers.
     float scalars[6] = {};
     float color[3] = {}, abs_x = 0.f, abs_y = 0.f;
-    float xx = 0.f, xy_cross = 0.f, yy = 0.f, samples = 0.f;
+    float xx = 0.f, xy_cross = 0.f, yy = 0.f;
+    static constexpr bool parallel_moments = Moments && !MaxT && !Weight;
+    using SampleCounter = std::conditional_t<parallel_moments, unsigned, float>;
+    SampleCounter samples = 0;
+
+    __device__ float sample_total() const {
+#if __CUDA_ARCH__ >= 800
+        if constexpr (parallel_moments)
+            return float(__reduce_add_sync(All, unsigned(samples)));
+#endif
+        return warp_sum(float(samples));
+    }
     BlendStats<MaxT, Weight> blend_stats;
 
     __device__ void visit(const Args &, Pixels &tile, const SplatData &s, int k, int idx, float dx, float dy) {
@@ -133,8 +165,58 @@ template <bool Abs, bool Moments, bool MaxT, bool Weight> struct RgbReplay {
             }
             // A clamped alpha has zero center derivative but still contributed.
             if constexpr (Moments)
-                samples += 1.f;
+                samples += SampleCounter(1);
         }
+    }
+
+    __device__ void flush_parallel(const Args &a, const SplatData &s
+#ifdef LITE_RASTER_REPRODUCIBLE
+                                   , float *partials, uint8_t *written
+#endif
+    ) {
+        int lane = threadIdx.x;
+        const int field = lane / 2;
+        // Each even lane reduces one field using the original FP32 sum order.
+        const float values[16] = {scalars[1], scalars[2], scalars[3], scalars[4], scalars[5], scalars[0],
+                                  color[0], color[1], color[2], abs_x, abs_y, xx, xy_cross, yy, 0.f, 0.f};
+        float value = reduce_moment_fields<16, 16>(values, lane);
+        const float count = sample_total();
+        if (lane & 1)
+            return;
+        if (field == 14)
+            value = count;
+
+        // The former lane-zero multiplier still runs after the exact same sum.
+        const float sign = -s.opacity;
+        if (field == 2 || field == 4)
+            value = .5f * sign * value;
+        if (field == 3)
+            value = sign * value;
+#ifdef LITE_RASTER_REPRODUCIBLE
+        float *partial = partials + size_t(s.id) * partial_stride<true>;
+        if (field < 9 || Abs)
+            partial[field] = value;
+        else if (field >= 11)
+            partial[field - 2] = value;
+        if (lane == 0)
+            written[s.id] = 1;
+#else
+        if (field < 2) {
+            atomicAdd(static_cast<float *>(a.din[XY]) + 2 * s.id + field, value);
+            atomicAdd(static_cast<float *>(a.moments) + 6 * s.id + field, value);
+        } else if (field < 5) {
+            atomicAdd(static_cast<float *>(a.din[Conic]) + 3 * s.id + field - 2, value);
+        } else if (field == 5) {
+            atomicAdd(static_cast<float *>(a.din[Opacity]) + s.id, value);
+        } else if (field < 9) {
+            atomicAdd(static_cast<float *>(a.din[Color]) + 3 * s.id + field - 6, value);
+        } else if (field < 11) {
+            if constexpr (Abs)
+                atomicAdd(static_cast<float *>(a.absgrad) + 2 * s.id + field - 9, value);
+        } else if (field < 15) {
+            atomicAdd(static_cast<float *>(a.moments) + 6 * s.id + field - 9, value);
+        }
+#endif
     }
 
     __device__ void flush(const Args &a, const Pixels &, const SplatData &s
@@ -143,6 +225,15 @@ template <bool Abs, bool Moments, bool MaxT, bool Weight> struct RgbReplay {
 #endif
     ) {
         blend_stats.flush(a, s.id);
+        if constexpr (parallel_moments) {
+            flush_parallel(a, s
+#ifdef LITE_RASTER_REPRODUCIBLE
+                           , partials, written
+#endif
+            );
+            return;
+        }
+        float count = 0.f;
         int lane = threadIdx.x;
 #pragma unroll
         for (int j = 0; j < 6; ++j)
@@ -158,7 +249,7 @@ template <bool Abs, bool Moments, bool MaxT, bool Weight> struct RgbReplay {
             xx = warp_sum(xx);
             xy_cross = warp_sum(xy_cross);
             yy = warp_sum(yy);
-            samples = warp_sum(samples);
+            count = sample_total();
         }
         if (lane == 0) {
 #ifdef LITE_RASTER_REPRODUCIBLE
@@ -171,10 +262,10 @@ template <bool Abs, bool Moments, bool MaxT, bool Weight> struct RgbReplay {
             partial[1] = make_float4(.5f * sign * scalars[5], scalars[0], color[0], color[1]);
             if constexpr (Abs && Moments) {
                 partial[2] = make_float4(color[2], abs_x, abs_y, xx);
-                partial[3] = make_float4(xy_cross, yy, samples, 0.f);
+                partial[3] = make_float4(xy_cross, yy, count, 0.f);
             } else if constexpr (Moments) {
                 partial[2] = make_float4(color[2], xx, xy_cross, yy);
-                partial[3].x = samples;
+                partial[3].x = count;
             } else if constexpr (Abs) {
                 partial[2] = make_float4(color[2], abs_x, abs_y, 0.f);
             } else {
@@ -195,7 +286,7 @@ template <bool Abs, bool Moments, bool MaxT, bool Weight> struct RgbReplay {
                 atomicAdd(stats + 2, xx);
                 atomicAdd(stats + 3, xy_cross);
                 atomicAdd(stats + 4, yy);
-                atomicAdd(stats + 5, samples);
+                atomicAdd(stats + 5, count);
             } else {
                 atomicAdd(xy, sign * (s.q.x * scalars[1] + s.q.y * scalars[2]));
                 atomicAdd(xy + 1, sign * (s.q.y * scalars[1] + s.q.z * scalars[2]));
@@ -218,16 +309,24 @@ template <bool Abs, bool Moments, bool MaxT, bool Weight> struct RgbReplay {
 
 #include "chunk_maps.cuh"
 
-template <typename Replay> __global__ void backward(Args a
+template <typename Replay, bool Ordered = false>
+__device__ __forceinline__ void backward_tile(Args a
 #ifdef LITE_RASTER_REPRODUCIBLE
-                                                     , Reduction reduction
+                                             , Reduction reduction
 #endif
+                                             , const int* order = nullptr
 ) {
     camera_images<CHANNELS>(a);
     __shared__ Tile<typename Replay::Pixels> tile;
     int lane = threadIdx.x, warp = threadIdx.y;
     int x0 = blockIdx.x * TileWidth, y0 = blockIdx.y * TileHeight;
     int tile_index = (blockIdx.z * gridDim.y + blockIdx.y) * gridDim.x + blockIdx.x;
+    if constexpr (Ordered) {
+        const int tw = (a.width - 1) / TileWidth + 1;
+        tile_index = order[blockIdx.x];
+        x0 = (tile_index % tw) * TileWidth;
+        y0 = (tile_index / tw) * TileHeight;
+    }
     int begin = static_cast<const int *>(a.in[Offsets])[tile_index];
     for (int chunk = warp; chunk < Chunks; chunk += Warps) {
         int slot = chunk * 32 + lane;
@@ -319,6 +418,70 @@ template <typename Replay> __global__ void backward(Args a
     }
 }
 
+template <typename Replay>
+__global__ void backward(Args a
+#ifdef LITE_RASTER_REPRODUCIBLE
+                         , Reduction reduction
+#endif
+) {
+    backward_tile<Replay>(a
+#ifdef LITE_RASTER_REPRODUCIBLE
+                          , reduction
+#endif
+    );
+}
+
+#if CHANNELS == 3 && FLAGS == 0 && LR_TILE_W == 16 && LR_TILE_H == 16 && !defined(LITE_RASTER_REPRODUCIBLE)
+template<bool Abs>
+__global__ void backward_ordered(Args args, const int* order) {
+    backward_tile<RgbReplay<Abs, false, false, false>, true>(args, order);
+}
+#endif
+
+#ifdef LITE_RASTER_CHUNK_MOMENT_MIN_BLOCKS
+template <typename Replay> constexpr bool moment_launch_bounds = false;
+template <bool Abs, bool Moments, bool MaxT, bool Weight>
+constexpr bool moment_launch_bounds<RgbReplay<Abs, Moments, MaxT, Weight>> = Moments && !MaxT && !Weight;
+
+template <typename Replay>
+__global__ __launch_bounds__(128, LITE_RASTER_CHUNK_MOMENT_MIN_BLOCKS) void backward_moments(Args a
+#ifdef LITE_RASTER_REPRODUCIBLE
+                                                                           , Reduction reduction
+#endif
+) {
+    backward_tile<Replay>(a
+#ifdef LITE_RASTER_REPRODUCIBLE
+                          , reduction
+#endif
+    );
+}
+#endif
+
+template <typename Replay>
+void launch_backward(const Args &a, dim3 grid, cudaStream_t stream
+#ifdef LITE_RASTER_REPRODUCIBLE
+                     , Reduction reduction
+#endif
+) {
+#ifdef LITE_RASTER_CHUNK_MOMENT_MIN_BLOCKS
+    // The tighter register budget accelerates moment replay only.
+    if constexpr (moment_launch_bounds<Replay>) {
+        backward_moments<Replay><<<grid, dim3(32, Warps), 0, stream>>>(a
+#ifdef LITE_RASTER_REPRODUCIBLE
+                                                                      , reduction
+#endif
+        );
+    } else
+#endif
+    {
+        backward<Replay><<<grid, dim3(32, Warps), 0, stream>>>(a
+#ifdef LITE_RASTER_REPRODUCIBLE
+                                                              , reduction
+#endif
+        );
+    }
+}
+
 #ifdef LITE_RASTER_REPRODUCIBLE
 template <bool Abs, bool Moments>
 __global__ void reduce_rows(Args a, Reduction reduction) {
@@ -355,7 +518,7 @@ __global__ void reduce_rows(Args a, Reduction reduction) {
 template <bool Abs, bool Moments>
 void launch_reduction(const Args &a, Reduction reduction, cudaStream_t stream) {
     dim3 grid((a.width + TileWidth - 1) / TileWidth, (a.height + TileHeight - 1) / TileHeight, a.cameras);
-    backward<RgbReplay<Abs, Moments, false, false>><<<grid, dim3(32, Warps), 0, stream>>>(a, reduction);
+    launch_backward<RgbReplay<Abs, Moments, false, false>>(a, grid, stream, reduction);
     reduce_rows<Abs, Moments><<<(reduction.rows + 15) / 16, 256, 0, stream>>>(a, reduction);
 }
 } // namespace
@@ -390,11 +553,11 @@ using Replay = std::conditional_t<CHANNELS == 3 && ImageFlags == 0, RgbReplay<Ab
                                   MapReplay<CHANNELS, ImageFlags, Abs, Moments, MaxT, Weight, TileArea>>;
 
 template <bool Moments> void launch_chunks(const Args *a, cudaStream_t stream) {
-    dim3 grid((a->width + TileWidth - 1) / TileWidth, (a->height + TileHeight - 1) / TileHeight, a->cameras), block(32, Warps);
+    dim3 grid((a->width + TileWidth - 1) / TileWidth, (a->height + TileHeight - 1) / TileHeight, a->cameras);
     if (a->absgrad)
-        backward<Replay<true, Moments>><<<grid, block, 0, stream>>>(*a);
+        launch_backward<Replay<true, Moments>>(*a, grid, stream);
     else
-        backward<Replay<false, Moments>><<<grid, block, 0, stream>>>(*a);
+        launch_backward<Replay<false, Moments>>(*a, grid, stream);
 }
 // The background sees the final transmittance, even on empty tiles.
 __global__ void background_backward(Args a) {
@@ -427,4 +590,15 @@ extern "C" int launch(const Args *a, cudaStream_t stream, bool backward_pass) {
     }
     return cudaGetLastError();
 }
+
+#if CHANNELS == 3 && FLAGS == 0 && LR_TILE_W == 16 && LR_TILE_H == 16
+extern "C" int chunk_rgb_ordered(const Args* args, const int* order, int tiles, cudaStream_t stream) {
+    const dim3 threads(32, Warps);
+    if (args->absgrad)
+        backward_ordered<true><<<tiles, threads, 0, stream>>>(*args, order);
+    else
+        backward_ordered<false><<<tiles, threads, 0, stream>>>(*args, order);
+    return cudaGetLastError();
+}
+#endif
 #endif

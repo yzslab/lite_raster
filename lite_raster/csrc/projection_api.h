@@ -3,6 +3,8 @@
 #include <cstdint>
 
 namespace lite_raster {
+inline constexpr int PendingProjectionThreads = 128;
+
 struct AdamGroup {
     float *param, *first, *second;
     float lr, beta1, beta2, eps;
@@ -26,6 +28,16 @@ struct ProjectionArgs {
     int tile_width_px, tile_height_px;
     float compact_box_mult = 1.f;
 };
+struct ProjectionWindow {
+    const bool *active;
+    const float2 *absolute;
+    const float *scale;
+    float *magnitude, *views;
+    double *first, *second;
+    int64_t *samples;
+    double loss_inverse, moment_inverse;
+};
+
 struct ProjectionStep {
     AdamGroup groups[4]; // mean, log scale, raw quaternion, opacity logit
     const int64_t *ids;
@@ -61,13 +73,22 @@ struct TilePairs {
 
 extern "C" {
 int projection(const lite_raster::ProjectionArgs*, int, cudaStream_t, bool);
+int projection_dense(const lite_raster::ProjectionArgs*, const float*, float*, float*, bool*, bool*, cudaStream_t);
 int projection_adam(const lite_raster::ProjectionArgs*, int, cudaStream_t, bool, const lite_raster::ProjectionStep*);
 int projection_adam_density(const lite_raster::ProjectionArgs*, const lite_raster::DensityProjectionStep*, cudaStream_t);
 int projection_pending(const lite_raster::ProjectionArgs*,const lite_raster::ProjectionStep*,
                        const int*,const int*,int,int64_t*,cudaStream_t);
+int projection_pending_scan(const lite_raster::ProjectionArgs*, const lite_raster::ProjectionStep*,
+                            const int*, const int*, int, int64_t*, int*, int64_t*, cudaStream_t);
 int projection_pending_interleaved(const lite_raster::ProjectionArgs*,const lite_raster::ProjectionStep*,
                                    const int*,const int*,int,int64_t*,cudaStream_t);
 int projection_pending_counts(const int*,const int64_t*,int64_t*,bool,cudaStream_t);
+int pending_emit_pairs(int, const lite_raster::TilePairs*, const float2*, const float*, const float*,
+                       const int*, const int64_t*, uint32_t*, uint32_t*, int,
+                       const int64_t*, int, int, cudaStream_t);
+int pending_sort_pairs(void*, size_t*, uint32_t*, uint32_t*, uint32_t*, uint32_t*,
+                       int, int, int*, cudaStream_t);
+int pending_finish_pairs(const uint32_t*, uint32_t*, const float*, int, int*, int, int, cudaStream_t);
 int intersect_tiles(const lite_raster::TilePairs*, int, const float2*, const int*, const float*, const float*,
                     const int64_t*, cudaStream_t);
 int emit_intersection_slots(const lite_raster::TilePairs*, int, const float2*, const int*, const float*, const float*,

@@ -31,13 +31,15 @@ _INCLUDES = {
     "handhold_geometry_loss": (),
     "visibility_weights": (),
     "stable_sampling": (),
-    "raster": ("raster_args.cuh",),
+    "raster": ("raster_args.cuh", "bucket_order.cuh"),
     "warp_backward": ("raster_args.cuh",),
     "chunk_backward": ("raster_args.cuh", "chunk_maps.cuh", "raster_replay.cuh"),
     "bucket_maps": ("raster_args.cuh", "chunk_maps.cuh", "raster_replay.cuh", "bucket_api.cuh", "bucket_order.cuh", "bucket_packed.cuh", "bucket_tasks.cuh"),
     "bucket_rgb": ("raster_args.cuh", "bucket_api.cuh", "bucket_order.cuh", "bucket_packed.cuh", "bucket_tasks.cuh"),
-    "fused_projection": ("pinhole.cuh", "rade_geometry.cuh", "adam.cuh", "rounding.cuh", "projection_api.h", "tile_intersections.cuh"),
-    "intersections": ("intersections_exact.cuh", "tile_intersections.cuh", "projection_api.h", "packed_sort.cuh", "two_stage_sort.cuh", "radix_agents.cuh", "stable_tile_sort.cuh"),
+    "density_rows": (),
+    "fused_projection": ("pinhole.cuh", "rade_geometry.cuh", "adam.cuh", "rounding.cuh", "projection_api.h", "tile_intersections.cuh", "smg_window.cuh", "dense_projection.cuh"),
+    "dense_sh": ("sh_color.cu",),
+    "intersections": ("intersections_exact.cuh", "tile_intersections.cuh", "projection_api.h", "packed_sort.cuh", "two_stage_sort.cuh", "radix_agents.cuh", "stable_tile_sort.cuh", "pending_sort.cuh"),
     "tile_loss": ("rgb_error.cuh",),
     "joint_loss": ("rgb_error.cuh",),
     "rgb_removal": ("raster_args.cuh",),
@@ -200,6 +202,8 @@ def compiled_path(source, cc, channels=0, flags=0, variant=(), *, tile=DEFAULT_T
         options.append("-DOPACITY_AWARE_RADIUS=1")
     if source == "cluster_bounds_cached":
         options += [f"-DCLUSTER_THREADS={flags}", f"-DCACHE_CLUSTER_WIDTH={flags}"]
+    if source == "chunk_backward" and cc == 86 and channels == 3 and not flags and tile == DEFAULT_TILE:
+        options.append("-DLITE_RASTER_CHUNK_MOMENT_MIN_BLOCKS=9")
     compiler = os.environ.get("LITE_RASTER_CXX") or os.environ.get("CXX") or os.environ.get("NVCC_CCBIN")
     if compiler:
         options += ["-ccbin", compiler]

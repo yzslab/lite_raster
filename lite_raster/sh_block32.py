@@ -54,6 +54,22 @@ class BlockSH:
         self._call("sh32_colors", args, pointer(self.values), dirs.shape[-2], degree, self.capacity,
                    dirs.shape[0] if dirs.ndim == 3 else 1, code)
 
+    def gather_refinement(self, param, state, parents, child_slots):
+        """Re-encode surviving SH rows and reset child moments in their new blocks."""
+        if (param.device != self.device or param.shape[1:] != self.shape[1:]
+                or any(t is None or t.device != self.device or t.dtype != torch.int64
+                       or t.shape != (len(param),) or not t.is_contiguous() for t in (parents, child_slots))):
+            raise ValueError("Packed SH refinement requires contiguous donor rows and child slots")
+        updated = BlockSH.__new__(BlockSH)
+        updated.shape, updated.state = tuple(param.shape), state
+        blocks = (len(param) + 31) // 32
+        updated.values = self.values.new_empty((blocks, self.values.shape[1]))
+        updated.moments = self.moments.new_empty((blocks, self.moments.shape[1]))
+        self._call("sh32_gather_refinement",
+                   *map(pointer, (self.values, self.moments, updated.values, updated.moments, parents, child_slots)),
+                   len(param), self.capacity, state.get("sh32_seed", 0), param.dtype == torch.bfloat16)
+        return updated
+
     def step(self, buffers, dc, settings, ids, dirs, degree, selective):
         seed = (self.state.get("sh32_seed", 0) + 1) & 0xffffffff
         groups = (AdamGroup * 2)(dc, AdamGroup(None, None, None, *settings, 0, False, seed))

@@ -1193,3 +1193,43 @@ extern "C" int px2_plan_and_forward(const lite_raster::px2::Px2ForwardArgs* args
     if (err != cudaSuccess) return err;
     return px2_reorder_and_clear_work(args, nullptr, stream);
 }
+
+#ifdef LITE_RASTER_PX2_AUTOGRAD
+namespace {
+constexpr int threads = 512;
+constexpr int per_lane = 16;
+constexpr int tile_bits = 13;
+constexpr int max_tiles = 1 << tile_bits;
+
+__global__ void sort_tiles_by_depth(const uint2* range, int count, uint32_t* order) {
+    using Sort = cub::BlockRadixSort<uint32_t, threads, per_lane>;
+    __shared__ typename Sort::TempStorage shared;
+    uint32_t keys[per_lane];
+    // Start with striped input for one coalesced load, then explicitly map
+    // into the blocked sort result. Low bits distinguish all tile IDs.
+    #pragma unroll
+    for (int i = 0; i < per_lane; ++i) {
+        const int tile = threadIdx.x + i * threads;
+        uint32_t depth = 0;
+        if (tile < count) {
+            const uint2 r = range[tile];
+            depth = min(r.y - r.x + 1u, (1u << (32 - tile_bits)) - 1u);
+        }
+        keys[i] = (depth << tile_bits) | uint32_t(tile);
+    }
+    Sort(shared).SortDescendingBlockedToStriped(keys, tile_bits, 32);
+    #pragma unroll
+    for (int i = 0; i < per_lane; ++i) {
+        const int rank = threadIdx.x + i * threads;
+        if (rank < count) order[rank] = keys[i] & (max_tiles - 1);
+    }
+    if (threadIdx.x == 0) order[count] = 0;
+}
+}  // namespace
+
+extern "C" int px2_sort_training_tiles(const uint2* ranges, uint32_t* order, int count, cudaStream_t stream) {
+    if (count <= 0 || count > max_tiles) return cudaErrorInvalidValue;
+    sort_tiles_by_depth<<<1, threads, 0, stream>>>(ranges, count, order);
+    return cudaGetLastError();
+}
+#endif

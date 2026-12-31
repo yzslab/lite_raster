@@ -18,12 +18,14 @@ def _compression(cc):
 
 
 class GradientWorkspace:
-    def __init__(self):
+    def __init__(self, *, compression_only=False):
         self._storage = None
         self._owner = None
         self._in_use = False
         self.growths = 0
         self.compressed = False
+        self._compression_only = compression_only
+        self.unavailable = False
 
     @property
     def capacity_bytes(self):
@@ -36,12 +38,17 @@ class GradientWorkspace:
         if os.environ.get("LITE_RASTER_DISABLE_VMM_COMPRESSION") != "1":
             storage = _compression(gpu_cc(reference.device)).allocate(reference, capacity, self._owner.cuda_stream)
         self.compressed = storage is not None
+        if self._compression_only and storage is None:
+            self.unavailable = True
+            self._storage = None
+            return False
         self._storage = storage if self.compressed else reference.new_empty(capacity)
         self.growths += 1
+        return True
 
     def prepare(self, points):
         """Reserve exactly the current logical footprint and queue its clear before the loss."""
-        if self._in_use or not points.numel() or torch.cuda.is_current_stream_capturing():
+        if self.unavailable or self._in_use or not points.numel() or torch.cuda.is_current_stream_capturing():
             return None
         owner = torch.cuda.current_stream(points.device)
         if self._owner is None:
@@ -51,8 +58,9 @@ class GradientWorkspace:
         self._in_use = True
         size = points.numel() // 2 * 7
         try:
-            if self._storage is None or size > self._storage.numel():
-                self._grow(points, size)
+            if (self._storage is None or size > self._storage.numel()) and not self._grow(points, size):
+                self.release()
+                return None
             return self._storage[:size].zero_()
         except torch.OutOfMemoryError:
             # Let the existing exact-sized adjoint retry after freeing the old reserve.

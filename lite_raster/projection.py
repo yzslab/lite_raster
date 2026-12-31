@@ -1,15 +1,16 @@
 """Dense FP32 projection for pinhole cameras, with optional RaDe geometry."""
 import ctypes as ct
+import math
 
 import torch
 
 from ._batch import check_batch
 from ._chained import project_encode
-from .backend import P, ProjectionArgs, check_launch, gpu_cc, library, pointer
+from .backend import P, ProjectionArgs, ProjectionWindow, check_launch, gpu_cc, library, pointer
 from .intersections import _check_sort_keys
 
 
-def _run(inputs, outputs, upstream, grads, stats, spec, backward, step=None, *, sort=(None, None), opacity_aware_radius=False):
+def _run(inputs, outputs, upstream, grads, stats, spec, backward, step=None, *, sort=(None, None), opacity_aware_radius=False, window=None):
     w, h, eps, radius_clip, mode = spec
     means = inputs[0]
     if not len(means):
@@ -25,7 +26,12 @@ def _run(inputs, outputs, upstream, grads, stats, spec, backward, step=None, *, 
         lib = library("fused_projection", gpu_cc(means.device),
                       variant=("opacity_aware",) if opacity_aware_radius else ())
         stream = torch.cuda.current_stream().cuda_stream
-        if step is None:
+        if window is not None:
+            active, absolute, scale, buffers, loss_scale = window
+            w = ProjectionWindow(*map(pointer, (active, absolute, scale, *buffers)),
+                                 1 / loss_scale, 1 / loss_scale**2)
+            check_launch(lib.projection_smg_window(ct.byref(args), ct.byref(w), stream))
+        elif step is None:
             check_launch(lib.projection(ct.byref(args), mode, stream, backward))
         else:
             check_launch(lib.projection_adam(ct.byref(args), mode, stream, backward, ct.byref(step)))
@@ -73,6 +79,27 @@ def _position_stats(means, state, b=1):
     return stats
 
 
+def request_smg_window(points, active, scale, buffers, loss_scale):
+    """Attach a one-use window update to the dense RGB projection backward."""
+    state = getattr(points, "position_moment_state", None)
+    if (state is None or points.ndim != 3 or not points.is_cuda or points.dtype != torch.float32
+            or not 1 <= points.shape[0] <= 4 or active.shape != points.shape[:2]
+            or active.dtype != torch.bool or scale is None or scale.shape not in ((2,), (1, 2))
+            or scale.dtype != torch.float32):
+        return
+    n = points.shape[1]
+    expected = (((n, 1), torch.float32), ((n, 1), torch.float32), ((n, 3), torch.float64),
+                ((n, 6), torch.float64), ((n,), torch.int64))
+    if (len(buffers) != len(expected)
+            or any(t.shape != shape or t.dtype != dtype for t, (shape, dtype) in zip(buffers, expected))
+            or any(t.device != points.device or not t.is_contiguous() for t in (active, scale, *buffers))):
+        return
+    # Match the exact reciprocal and square scaling used by the window accumulator.
+    fraction, exponent = math.frexp(loss_scale)
+    if fraction == .5 and -62 <= exponent <= 64:
+        state["smg_window"] = (active, scale, buffers, loss_scale)
+
+
 class _Projection(torch.autograd.Function):
     @staticmethod
     def forward(ctx, means, scales, quats, view, K, center, spec, compensate, isect, sort, opacity_aware_radius=False,
@@ -103,9 +130,28 @@ class _Projection(torch.autograd.Function):
                  for t, needed in zip((means, scales, quats), ctx.needs_input_grad[:3])]
         grads.append(torch.zeros_like(view) if ctx.needs_input_grad[3] else None)
         outputs = (radii, None, None, conic, None, None, None, comp, None, None)
-        stats = _position_stats(means, ctx.position_moment_state, len(view))
+        state = ctx.position_moment_state
+        state.pop("smg_window_done", None)
+        request = state.pop("smg_window", None)
+        absolute = state.pop("smg_absolute", None)
+        window = None
+        if request is not None and absolute is not None and ctx.spec[-1] == 0 and grads[3] is None:
+            active, scale, buffers, loss_scale = request
+            pixel = state.get("pixel")
+            if (pixel is not None and state.get("pixel_ssim") is None
+                    and pixel.shape == (len(view), len(means), 6)
+                    and absolute.shape == (len(view), len(means), 2)
+                    and all(t.dtype == means.dtype and t.device == means.device and t.is_contiguous()
+                            for t in (pixel, absolute))):
+                stats = (pixel, None, None, None)
+                window = (active, absolute, scale, buffers, loss_scale)
+        if window is None:
+            stats = _position_stats(means, state, len(view))
         _run(inputs, outputs, [t.contiguous() if t is not None else None for t in upstream[:10]],
-             grads, stats, ctx.spec, True)
+             grads, stats, ctx.spec, True, window=window)
+        if window is not None:
+            torch.autograd.graph.increment_version(buffers)
+            state["smg_window_done"] = True
         return tuple(grads) + (None,) * (len(ctx.needs_input_grad) - len(grads))
 
 

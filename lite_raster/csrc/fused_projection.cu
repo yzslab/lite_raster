@@ -4,6 +4,7 @@
 #include <cuda_bf16.h>
 #include <type_traits>
 #include <cooperative_groups.h>
+#include <cub/block/block_scan.cuh>
 #include "adam.cuh"
 #include "pinhole.cuh"
 #include "rade_geometry.cuh"
@@ -83,6 +84,8 @@ __device__ M mm(M a, M b) {
         }
     return result;
 }
+
+#include "smg_window.cuh"
 
 struct NoStep {};
 struct Activated { V mean, scale; Q quat; float alpha, length; };
@@ -345,6 +348,37 @@ __device__ __forceinline__ float variance_value(const lite_raster::AdamGroup &a,
     return a.moment_format == 1 ? lite_raster::load_value<true>(a.second, offset) : a.second[offset];
 }
 
+template<int B>
+__global__ void project_smg_window(lite_raster::ProjectionArgs a, lite_raster::ProjectionWindow window) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= a.n)
+        return;
+    unsigned visible = 0;
+    #pragma unroll
+    for (int c = 0; c < B; ++c)
+        visible |= unsigned(window.active[int64_t(c) * a.n + i]) << c;
+    if (!visible)
+        return;
+
+    Window values(window, i);
+    #pragma unroll 1
+    for (int c = 0; c < B; ++c) {
+        if (!(visible & (1u << c)))
+            continue;
+        auto view = camera_args<false>(a, c);
+        float world[10] = {};
+        if (static_cast<const int *>(view.out[Radius])[i]) {
+            const float *v = view.view;
+            const M R(v[0],v[4],v[8], v[1],v[5],v[9], v[2],v[6],v[10]);
+            const V mean = glm::make_vec3(view.mean + 3*i), t(v[3],v[7],v[11]);
+            const V m = R * mean + t;
+            project_position_moments(m, R, view.K[0], view.K[4], view.stats[0] + 6*i, world);
+        }
+        values.accumulate(window, int64_t(c) * a.n + i, world);
+    }
+    values.store(window, i);
+}
+
 template<bool Single>
 __device__ void accumulate_density(const lite_raster::ProjectionArgs &a, const lite_raster::DensityProjectionStep &step,
                                    int compact_row, int64_t row, bool &visible, float &entropy_views) {
@@ -501,13 +535,21 @@ __global__ void gather_project(lite_raster::ProjectionArgs a, lite_raster::Proje
     }
 }
 
-template<bool Single>
+template<bool Single, bool Scan = false>
 __global__ void project_pending_rows(lite_raster::ProjectionArgs args,lite_raster::ProjectionStep step,
-                                     const int *clusters,const int *count,int cluster,int64_t *ids) {
-    const int i=blockIdx.x*blockDim.x+threadIdx.x, capacity=args.n;
-    if (i>=capacity) return;
+                                     const int *clusters,const int *count,int cluster,int64_t *ids,
+                                     int* starts = nullptr, int64_t* totals = nullptr) {
+    const int begin = blockIdx.x * blockDim.x;
+    const int i = begin + threadIdx.x, capacity = args.n;
     const int n=*count;
-    if (i>=n) {
+    if constexpr (Scan) {
+        if (begin >= n) {
+            if (threadIdx.x == 0) totals[blockIdx.x] = 0;
+            return;
+        }
+    } else if (i >= capacity) {
+        return;
+    } else if (i >= n) {
         // The compact camera-major rows occupy the prefix of every output.
         // Only the count scan reads the unused suffix.
         if constexpr (Single) args.tile_counts[i]=0;
@@ -515,18 +557,31 @@ __global__ void project_pending_rows(lite_raster::ProjectionArgs args,lite_raste
             args.tile_counts[int64_t(args.cameras)*n+int64_t(c)*(capacity-n)+i-n]=0;
         return;
     }
-    const int64_t row=int64_t(clusters[i/cluster])*cluster+i%cluster;
-    ids[i]=row;
-    if constexpr (!Single) args.n=n;
-    const Activated active=activate_row(step,row);
-    put3(const_cast<float*>(args.scale)+3*i,active.scale);
-    V gm(0.f),gs(0.f); Q gq(0.f);
-    if constexpr (Single) {
-        project_view<0,false,false,true>(args,step,i,gm,gs,gq,0.f,&active);
-    } else for (int c=0;c<args.cameras;++c) {
-        auto camera_step=step;
-        camera_step.opacity+=int64_t(c)*n;
-        project_view<0,false,false,true>(camera_args<false>(args,c),camera_step,i,gm,gs,gq,0.f,&active);
+    int local_count = 0;
+    if (!Scan || i < n) {
+        const int64_t row = int64_t(clusters[i / cluster]) * cluster + i % cluster;
+        ids[i] = row;
+        if constexpr (!Single) args.n = n;
+        const Activated active = activate_row(step, row);
+        put3(const_cast<float*>(args.scale) + 3 * i, active.scale);
+        V gm(0.f), gs(0.f);
+        Q gq(0.f);
+        if constexpr (Single) {
+            project_view<0, false, false, true>(args, step, i, gm, gs, gq, 0.f, &active);
+        } else for (int c = 0; c < args.cameras; ++c) {
+            auto camera_step = step;
+            camera_step.opacity += int64_t(c) * n;
+            project_view<0, false, false, true>(camera_args<false>(args, c), camera_step, i, gm, gs, gq, 0.f, &active);
+        }
+        if constexpr (Scan) local_count = args.tile_counts[i];
+    }
+    if constexpr (Scan) {
+        using ScanBlock = cub::BlockScan<int, lite_raster::PendingProjectionThreads>;
+        __shared__ typename ScanBlock::TempStorage scratch;
+        int offset, total;
+        ScanBlock(scratch).ExclusiveSum(local_count, offset, total);
+        if (i < n) starts[i] = offset;
+        if (threadIdx.x == 0) totals[blockIdx.x] = total;
     }
 }
 
@@ -639,8 +694,29 @@ int dispatch(const lite_raster::ProjectionArgs *a, int mode, cudaStream_t stream
 
 } // namespace
 
+#include "dense_projection.cuh"
+
 extern "C" int projection(const lite_raster::ProjectionArgs *a, int mode, cudaStream_t stream, bool back) {
     return dispatch(a, mode, stream, back, NoStep{});
+}
+
+extern "C" int projection_smg_window(const lite_raster::ProjectionArgs *a,
+                                     const lite_raster::ProjectionWindow *window, cudaStream_t stream) {
+    if (a->cameras < 1 || a->cameras > 4 || a->gv || !a->stats[0] || a->stats[1] || a->stats[2] || a->stats[3])
+        return cudaErrorInvalidValue;
+    if (!a->n) return cudaSuccess;
+    auto plain = *a;
+    plain.stats[0] = nullptr;
+    launch<0>(plain, stream, true, NoStep{});
+    if (auto error = cudaGetLastError()) return error;
+    const int blocks = (a->n + 127) / 128;
+    switch (a->cameras) {
+        case 1: project_smg_window<1><<<blocks,128,0,stream>>>(*a,*window); break;
+        case 2: project_smg_window<2><<<blocks,128,0,stream>>>(*a,*window); break;
+        case 3: project_smg_window<3><<<blocks,128,0,stream>>>(*a,*window); break;
+        case 4: project_smg_window<4><<<blocks,128,0,stream>>>(*a,*window); break;
+    }
+    return cudaGetLastError();
 }
 
 extern "C" int projection_adam(const lite_raster::ProjectionArgs *a, int mode, cudaStream_t stream, bool back,
@@ -660,11 +736,22 @@ extern "C" int projection_adam_density(const lite_raster::ProjectionArgs *a,
 
 extern "C" int projection_pending(const lite_raster::ProjectionArgs *args,const lite_raster::ProjectionStep *step,
                                   const int *clusters,const int *count,int cluster,int64_t *ids,cudaStream_t stream) {
-    const int blocks=(args->n-1)/128+1;
+    constexpr int PendingProjectionThreads = lite_raster::PendingProjectionThreads;
+    const int blocks = (args->n - 1) / PendingProjectionThreads + 1;
     if (args->cameras==1)
-        project_pending_rows<true><<<blocks,128,0,stream>>>(*args,*step,clusters,count,cluster,ids);
+        project_pending_rows<true><<<blocks,PendingProjectionThreads,0,stream>>>(*args,*step,clusters,count,cluster,ids);
     else
-        project_pending_rows<false><<<blocks,128,0,stream>>>(*args,*step,clusters,count,cluster,ids);
+        project_pending_rows<false><<<blocks,PendingProjectionThreads,0,stream>>>(*args,*step,clusters,count,cluster,ids);
+    return cudaGetLastError();
+}
+
+extern "C" int projection_pending_scan(const lite_raster::ProjectionArgs* args, const lite_raster::ProjectionStep* step,
+                                        const int* clusters, const int* count, int cluster, int64_t* ids,
+                                        int* starts, int64_t* totals, cudaStream_t stream) {
+    constexpr int PendingProjectionThreads = lite_raster::PendingProjectionThreads;
+    const int blocks = (args->n - 1) / PendingProjectionThreads + 1;
+    project_pending_rows<true, true><<<blocks, PendingProjectionThreads, 0, stream>>>(
+        *args, *step, clusters, count, cluster, ids, starts, totals);
     return cudaGetLastError();
 }
 

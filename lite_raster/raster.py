@@ -134,9 +134,24 @@ def _run(inputs, outputs, cache, spec, upstream=(), grads=(), absolute=None, mom
                                                      pointer(partials), ends.numel(), torch.cuda.current_stream().cuda_stream))
             return
         lib = library(source, gpu_cc(xy.device), channels, flags, tile=tile)
-        check_launch(
-            lib.launch(ct.byref(args), torch.cuda.current_stream().cuda_stream, bool(grads))
-        )
+        stream = torch.cuda.current_stream().cuda_stream
+        order = extra[3] if len(extra) > 3 else None
+        if (order is not None and backward_impl == "chunk" and channels == 3 and not flags
+                and tile == DEFAULT_TILE and xy.ndim == 2 and moments is None
+                and candidates is None and (not grads or grads[7] is None)):
+            check_launch(lib.chunk_rgb_ordered(ct.byref(args), pointer(order), order.numel(), stream))
+        else:
+            check_launch(lib.launch(ct.byref(args), stream, bool(grads)))
+
+
+def chunk_rgb_tile_order(offsets, ids):
+    """Prepare descending tile workloads for compatible B1 RGB replay."""
+    order = offsets.new_empty(offsets.numel())
+    with torch.cuda.device(offsets.device):
+        stream = torch.cuda.current_stream().cuda_stream
+        lib = library("raster", gpu_cc(offsets.device), 3)
+        check_launch(lib.chunk_rgb_tile_order(pointer(offsets), pointer(order), ids.numel(), order.numel(), stream))
+    return order
 
 
 class _Raster(torch.autograd.Function):
@@ -150,6 +165,7 @@ class _Raster(torch.autograd.Function):
                 and bucket_options.half2 and bucket_options.forward_strips == 4):
             bucket_options = bucket_options._replace(packed_half2=True)
         ctx.spec = (w, h, f, impl, bucket_options._replace(packed=None), flat_gradients, tile)
+        ctx.tile_order = extra[3:4]
         inputs = (xy, conic, opacity, colors, z, plane, normals, bg, K, offsets, ids)
 
         def image(channels, enabled=True, dtype=None):
@@ -181,7 +197,7 @@ class _Raster(torch.autograd.Function):
         hit = cache[-1]
         if impl == "bucket":
             cache += _bucket.allocate(xy, ids, w, h, f, colors.shape[-1], bucket_options, tile)
-        _run(inputs, outputs, cache, (w, h, f, impl, bucket_options, flat_gradients, tile))
+        _run(inputs, outputs, cache, (w, h, f, impl, bucket_options, flat_gradients, tile, *ctx.tile_order))
         ctx.reproducible = bool(reduction)
         if ctx.reproducible:
             slots, ends, ctx.workspace = reduction
@@ -273,7 +289,7 @@ class _Raster(torch.autograd.Function):
         moments = xy.new_zeros((*xy.shape[:-1], 6)) if collect_moments else None
         max_t = xy.new_zeros(xy.shape[:-1]) if collect_max_t else None
         weight = xy.new_zeros(xy.shape[:-1]) if collect_weight else None
-        _run(inputs, outputs, cache, (width, height, flags, impl, bucket_options, flat_gradients, tile), upstream, grads, absolute, moments,
+        _run(inputs, outputs, cache, (width, height, flags, impl, bucket_options, flat_gradients, tile, *ctx.tile_order), upstream, grads, absolute, moments,
              candidates if abs_only else None, max_t, weight, reduction)
         if max_t is not None:
             previous = getattr(xy, "max_transmittance", None)
@@ -290,6 +306,8 @@ class _Raster(torch.autograd.Function):
             xy.position_moments = moments if previous is None else previous + moments
             if state is not None:
                 state["pixel"] = xy.position_moments
+                if "smg_window" in state and impl == "chunk" and not flags and absolute is not None:
+                    state["smg_absolute"] = xy.absgrad
         return tuple(grads) + (None,) * (4 + len(reduction))
 
 

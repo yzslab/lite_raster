@@ -1,5 +1,6 @@
 """Batched projection and indexed SH with a deferred, fused LiteGSAdam step."""
 import ctypes as ct
+from functools import lru_cache
 from weakref import ref
 
 import torch
@@ -242,21 +243,53 @@ class BackwardAdam:
                 self.bounds_updates[name] = (ref(param), param._version - 1, param._version, row_ref)
 
 
+@lru_cache(maxsize=8)
+def _projection_reader(device, stream, opacity_aware_radius, cluster):
+    module = _extension(gpu_cc(device), opacity_aware_radius, cluster)
+    reader = module.ProjectionCountReader()
+    return module, reader
+
+
+def prepare_cached_projection(bounds, pre, raw, updates):
+    """Bind the current cluster cache, camera and count reader for native submission."""
+    means, scales = raw[:2]
+    view, K, _, center = pre
+    if not bounds.cached or not bounds.n or not bounds.matches(means, scales):
+        raise ValueError("Cached projection requires matching cluster bounds on the current stream")
+    if getattr(bounds, "_pending_projection_reader", None) is None:
+        bounds._pending_projection_reader = _projection_reader(
+            means.device, bounds.stream, bounds.opacity_aware_radius, bounds.size)
+    dirty, refresh_count = bounds._refresh_range((means, scales), (means._version, scales._version), updates)
+    camera = view.contiguous(), K.contiguous(), center.contiguous()
+    cached = bounds.endpoints, bounds.max_scales, bounds.visible, bounds.counts, bounds.selected, bounds.count
+    # The CUDA submission replaces selected clusters even if a later stage fails.
+    bounds.versions = bounds.last_rows = None
+    return camera, cached, dirty is not None, refresh_count
+
+
 def project_pending_rgb(ctx, bounds, pre, raw, adam, spec, tile, updates, *, onesweep=False,
                         compact_box_mult=1., compensate=False, compensate_grad=True, interleave=False):
     """Run the direct RGB projection with device-side candidate row counts."""
-    view, K, _, center = pre
     w, h, eps, clip, _ = spec
-    view, K, center = view.contiguous(), K.contiguous(), center.contiguous()
-    clusters, count = bounds.visible_rows(pre, raw[0], raw[1], eps, updates, pending=True)
-    ids, scales, radii, xy, z, conic, dirs, opacity, *tail = _extension(
-        gpu_cc(raw[0].device), bounds.opacity_aware_radius).project_pending(
+    if bounds.cached and adam.block32_sh:
+        camera, cached, dirty, refresh_count = prepare_cached_projection(bounds, pre, raw, updates)
+        module, reader = bounds._pending_projection_reader
+        view, K, center = camera
+        result = module.project_cached(raw, camera, cached, tile_shape(tile), bounds.size, refresh_count,
+                                       w, h, eps, clip, compact_box_mult, dirty, onesweep, compensate,
+                                       compensate_grad, interleave, reader)
+    else:
+        view, K, _, center = pre
+        view, K, center = view.contiguous(), K.contiguous(), center.contiguous()
+        clusters, count = bounds.visible_rows(pre, raw[0], raw[1], eps, updates, pending=True)
+        result = _extension(gpu_cc(raw[0].device), bounds.opacity_aware_radius).project_pending(
             raw, view, K, center, clusters, count, bounds.size, w, h, eps, clip, tile_shape(tile),
             onesweep, compact_box_mult, compensate, compensate_grad, interleave)
+    ids, scales, radii, xy, z, conic, dirs, opacity, *tail = result
     *isects, compensation = tail
     if adam.block32_sh:
         ids._physical_block32 = bounds.size % 32 == 0
-    bounds.last_rows = ids
+    bounds.commit_pending_projection(raw, ids)
     empty = scales.new_empty(0)
     ctx.spec, ctx.adam = spec, adam
     ctx.position_moment_state = {}

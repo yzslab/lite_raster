@@ -89,6 +89,12 @@ class ClusterBounds:
         return (self.model[0]() is means and self.model[1]() is scales and self.n == len(means)
                 and means.device == self.device and torch.cuda.current_stream(means.device).cuda_stream == self.stream)
 
+    def commit_pending_projection(self, raw, ids):
+        # The bounds describe the versions used for projection, before the caller
+        # records any optimizer writes.
+        self.versions = raw[0]._version, raw[1]._version
+        self.last_rows = ids
+
     def _refresh_range(self, params, versions, updates):
         # Only trust a single, observed optimizer update from the cached version
         # to the current version, and only for the exact rows last selected here.

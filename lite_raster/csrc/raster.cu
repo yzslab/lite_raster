@@ -7,6 +7,18 @@
 #include <cuda_runtime.h>
 namespace cg = cooperative_groups;
 #include "raster_args.cuh"
+#if CHANNELS == 3 && FLAGS == 0 && LR_TILE_W == 16 && LR_TILE_H == 16
+namespace {
+constexpr unsigned All = 0xffffffffu;
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
+#include "bucket_order.cuh"
+#else
+__global__ void order_tiles(const int*, int* order, int, int tiles) {
+    for (int i = threadIdx.x; i < tiles; i += blockDim.x) order[i] = i;
+}
+#endif
+}
+#endif
 __device__ inline void add(float *p, float value) {
     auto group = cg::coalesced_threads();
     value = cg::reduce(group, value, cg::plus<float>());
@@ -14,14 +26,23 @@ __device__ inline void add(float *p, float value) {
         atomicAdd(p, value);
 }
 __device__ inline float dot3(float3 a, float3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
-template <int D, int F, bool Back> __global__ void raster(Args a) {
+template <int D, int F, bool Back, bool Ordered = false>
+__global__ void raster(Args a, const int* order = nullptr) {
     camera_images<D>(a);
     constexpr bool inv = F & Inverse, hardInverse = F & Hard, hardZ = F & HardDepth, expz = F & Expected,
                    median = F & Median, normal = F & Normal, rade = F & Rade;
     constexpr bool hard = hardInverse || hardZ || (F & ReturnHardAlpha);
     constexpr bool depth = inv || hardInverse || hardZ || expz || median;
-    const int x = blockIdx.x * TileWidth + threadIdx.x, y = blockIdx.y * TileHeight + threadIdx.y;
-    const int pixel = y * a.width + x, tile = (blockIdx.z * gridDim.y + blockIdx.y) * gridDim.x + blockIdx.x;
+    int tile = (blockIdx.z * gridDim.y + blockIdx.y) * gridDim.x + blockIdx.x;
+    int tile_x = blockIdx.x, tile_y = blockIdx.y;
+    if constexpr (Ordered) {
+        const int tw = (a.width - 1) / TileWidth + 1;
+        tile = order[blockIdx.x];
+        tile_x = tile % tw;
+        tile_y = tile / tw;
+    }
+    const int x = tile_x * TileWidth + threadIdx.x, y = tile_y * TileHeight + threadIdx.y;
+    const int pixel = y * a.width + x;
     const int area = a.width * a.height;
     const bool inside = x < a.width && y < a.height;
     const int *offset = (int *)a.in[Offsets], *ids = (int *)a.in[Ids];
@@ -328,3 +349,16 @@ extern "C" int launch(Args *args, cudaStream_t stream, bool backward) {
         raster<CHANNELS, FLAGS, false><<<blocks, threads, 0, stream>>>(*args);
     return cudaGetLastError();
 }
+
+#if CHANNELS == 3 && FLAGS == 0 && LR_TILE_W == 16 && LR_TILE_H == 16
+extern "C" int chunk_rgb_tile_order(const int* offsets, int* order, int pairs, int tiles, cudaStream_t stream) {
+    order_tiles<<<1, 1024, 0, stream>>>(offsets, order, pairs, tiles);
+    return cudaGetLastError();
+}
+
+extern "C" int chunk_rgb_ordered(const Args* args, const int* order, int tiles, cudaStream_t stream) {
+    const dim3 threads(TileWidth, TileHeight);
+    raster<3, 0, false, true><<<tiles, threads, 0, stream>>>(*args, order);
+    return cudaGetLastError();
+}
+#endif
