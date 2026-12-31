@@ -12,7 +12,7 @@
 namespace lite_raster {
 namespace fast {
 
-constexpr int kMaxViews = 4;
+constexpr int kMaxViews = 8;
 constexpr int kGeomChannels = 11;  // 0..2: means, 3..5: scales, 6..9: rotations, 10: opacity
 constexpr int kWorkloadWords = 4 + kMaxViews;
 constexpr int kInterleavedProjectionThreads = 64;

@@ -45,7 +45,7 @@ def _extension(cc, nvcc=None, image_pipeline=False):
 
 
 def create_session(capacity: int, max_W: int, max_H: int, init_pair_cap: int = 2097152,
-                   device=None, *, image_pipeline: bool = False):
+                   device=None, *, image_pipeline: bool = False, max_views: int = 4):
     """Create a native RGB session on the current, visible CUDA device 0.
 
     The caller owns the training schedule and validates the workload before
@@ -60,4 +60,4 @@ def create_session(capacity: int, max_W: int, max_H: int, init_pair_cap: int = 2
     if device.type != "cuda" or device.index not in (None, 0) or torch.cuda.current_device() != 0:
         raise ValueError("FastRgbSession requires current CUDA device 0. Select the GPU with CUDA_VISIBLE_DEVICES.")
     ext = _extension(gpu_cc(0), rgb_compiler(), image_pipeline)
-    return ext.FastRgbSession(int(capacity), int(max_W), int(max_H), int(init_pair_cap))
+    return ext.FastRgbSession(int(capacity), int(max_W), int(max_H), int(init_pair_cap), int(max_views))

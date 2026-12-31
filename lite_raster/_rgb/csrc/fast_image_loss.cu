@@ -6,7 +6,7 @@ namespace {
 
 struct Input {
     const float* rgb;
-    const uint8_t* targets[4];
+    const uint8_t* targets[8];
     int64_t n_stride, c_stride, h_stride, w_stride;
     int h, w, strips_x, strip_rows;
     float l1, l2, dssim;
@@ -153,6 +153,7 @@ extern "C" int instant_image_loss(const float* rgb, const uint8_t* const* target
     const int blocks = (strips + 1) / 2;
     const int planes = 3 * batch;
     Input input{rgb, {}, strides[0], strides[1], strides[2], strides[3], h, w, strips_x, strip_rows, l1, l2, dssim};
+    if (batch <= 0 || batch > int(sizeof(input.targets) / sizeof(input.targets[0]))) return cudaErrorInvalidValue;
     for (int i = 0; i < batch; ++i) input.targets[i] = targets[i];
     const float inv_n = 1.f / float(planes * h * w);
     const dim3 grid(blocks, 1, planes);

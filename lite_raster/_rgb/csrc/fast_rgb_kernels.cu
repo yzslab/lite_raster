@@ -484,6 +484,16 @@ void touch_single_view_project_kernels() {
 // ============================================================================
 // Extern "C" dispatchers
 // ============================================================================
+template <typename Launch>
+static void dispatch_views(int batch, Launch launch) {
+    switch (batch) {
+        case 8: launch(std::integral_constant<int, 8>{}); break;
+        case 4: launch(std::integral_constant<int, 4>{}); break;
+        case 2: launch(std::integral_constant<int, 2>{}); break;
+        case 1: launch(std::integral_constant<int, 1>{}); break;
+    }
+}
+
 extern "C" int fast_warmup_kernels() {
     using namespace lite_raster::fast;
     touch_kernel(clear_fast_counters_kernel);
@@ -726,22 +736,13 @@ extern "C" int fast_project_and_emit(const lite_raster::fast::SessionBuffers* bu
         if (write_z) fast_project_and_emit_kernel<D, V, true><<<blocks, 128, 0, stream>>>(*buf, d_ctrl);
         else         fast_project_and_emit_kernel<D, V, false><<<blocks, 128, 0, stream>>>(*buf, d_ctrl);
     };
-    if (B == 4) {
-        if (sh_deg == 0)      launch(std::integral_constant<int, 0>{}, std::integral_constant<int, 4>{});
-        else if (sh_deg == 1) launch(std::integral_constant<int, 1>{}, std::integral_constant<int, 4>{});
-        else if (sh_deg == 2) launch(std::integral_constant<int, 2>{}, std::integral_constant<int, 4>{});
-        else                  launch(std::integral_constant<int, 3>{}, std::integral_constant<int, 4>{});
-    } else if (B == 2) {
-        if (sh_deg == 0)      launch(std::integral_constant<int, 0>{}, std::integral_constant<int, 2>{});
-        else if (sh_deg == 1) launch(std::integral_constant<int, 1>{}, std::integral_constant<int, 2>{});
-        else if (sh_deg == 2) launch(std::integral_constant<int, 2>{}, std::integral_constant<int, 2>{});
-        else                  launch(std::integral_constant<int, 3>{}, std::integral_constant<int, 2>{});
-    } else {
-        if (sh_deg == 0)      launch(std::integral_constant<int, 0>{}, std::integral_constant<int, 1>{});
-        else if (sh_deg == 1) launch(std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{});
-        else if (sh_deg == 2) launch(std::integral_constant<int, 2>{}, std::integral_constant<int, 1>{});
-        else                  launch(std::integral_constant<int, 3>{}, std::integral_constant<int, 1>{});
-    }
+    const auto dispatch_degree = [&](auto views) {
+        if (sh_deg == 0)      launch(std::integral_constant<int, 0>{}, views);
+        else if (sh_deg == 1) launch(std::integral_constant<int, 1>{}, views);
+        else if (sh_deg == 2) launch(std::integral_constant<int, 2>{}, views);
+        else                  launch(std::integral_constant<int, 3>{}, views);
+    };
+    dispatch_views(B, dispatch_degree);
 #if defined(LITE_PARITY_INTERLEAVED_PROJECTION) && (defined(LITE_PARITY_PACKED_BINNING_FOOTPRINT) || defined(LITE_PARITY_SINGLE_VIEW_PACKED_PROJECT))
     if (packed_footprint) fast_walk_large_kernel<true><<<walk_blocks, 128, 0, stream>>>(*buf, d_ctrl);
     else
@@ -769,9 +770,7 @@ extern "C" int fast_clear_visible_grads(const lite_raster::fast::SessionBuffers*
         else if (has_abs) fast_clear_visible_grads_kernel<V, true, false><<<blocks, 128, 0, stream>>>(*buf, d_ctrl);
         else              fast_clear_visible_grads_kernel<V, false, false><<<blocks, 128, 0, stream>>>(*buf, d_ctrl);
     };
-    if (B == 4)      launch(std::integral_constant<int, 4>{});
-    else if (B == 2) launch(std::integral_constant<int, 2>{});
-    else             launch(std::integral_constant<int, 1>{});
+    dispatch_views(B, launch);
     return cudaGetLastError();
 }
 
@@ -783,9 +782,9 @@ extern "C" int fast_loss_px2_u8_ctrl(const lite_raster::fast::SessionBuffers* bu
     const int strip_rows = (H <= 256) ? 16 : ((H <= 512) ? 32 : 64);
     const int strips_y = (H + strip_rows - 1) / strip_rows;
     const dim3 grid((strips_x * strips_y + 1) / 2, 1, B * 3);
-    if (B == 4)      fast_loss_px2_u8_kernel<4><<<grid, 64, 0, stream>>>(*buf, d_ctrl, H, W, strip_rows, strips_x);
-    else if (B == 2) fast_loss_px2_u8_kernel<2><<<grid, 64, 0, stream>>>(*buf, d_ctrl, H, W, strip_rows, strips_x);
-    else             fast_loss_px2_u8_kernel<1><<<grid, 64, 0, stream>>>(*buf, d_ctrl, H, W, strip_rows, strips_x);
+    dispatch_views(B, [&](auto views) {
+        fast_loss_px2_u8_kernel<decltype(views)::value><<<grid, 64, 0, stream>>>(*buf, d_ctrl, H, W, strip_rows, strips_x);
+    });
     return cudaGetLastError();
 }
 
@@ -882,22 +881,13 @@ extern "C" int fast_cov2d_sh_adam_step(const lite_raster::fast::SessionBuffers* 
         }
         launch_variant(std::false_type{}, std::false_type{}, std::false_type{}, std::false_type{}, std::false_type{});
     };
-    if (B == 4) {
-        if (sh_deg == 0)      launch(std::integral_constant<int, 0>{}, std::integral_constant<int, 4>{});
-        else if (sh_deg == 1) launch(std::integral_constant<int, 1>{}, std::integral_constant<int, 4>{});
-        else if (sh_deg == 2) launch(std::integral_constant<int, 2>{}, std::integral_constant<int, 4>{});
-        else                  launch(std::integral_constant<int, 3>{}, std::integral_constant<int, 4>{});
-    } else if (B == 2) {
-        if (sh_deg == 0)      launch(std::integral_constant<int, 0>{}, std::integral_constant<int, 2>{});
-        else if (sh_deg == 1) launch(std::integral_constant<int, 1>{}, std::integral_constant<int, 2>{});
-        else if (sh_deg == 2) launch(std::integral_constant<int, 2>{}, std::integral_constant<int, 2>{});
-        else                  launch(std::integral_constant<int, 3>{}, std::integral_constant<int, 2>{});
-    } else {
-        if (sh_deg == 0)      launch(std::integral_constant<int, 0>{}, std::integral_constant<int, 1>{});
-        else if (sh_deg == 1) launch(std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{});
-        else if (sh_deg == 2) launch(std::integral_constant<int, 2>{}, std::integral_constant<int, 1>{});
-        else                  launch(std::integral_constant<int, 3>{}, std::integral_constant<int, 1>{});
-    }
+    const auto dispatch_degree = [&](auto views) {
+        if (sh_deg == 0)      launch(std::integral_constant<int, 0>{}, views);
+        else if (sh_deg == 1) launch(std::integral_constant<int, 1>{}, views);
+        else if (sh_deg == 2) launch(std::integral_constant<int, 2>{}, views);
+        else                  launch(std::integral_constant<int, 3>{}, views);
+    };
+    dispatch_views(B, dispatch_degree);
     return cudaGetLastError();
 }
 
@@ -913,9 +903,7 @@ extern "C" int fast_observe_frequency(const lite_raster::fast::SessionBuffers* b
         else
             fast_observe_frequency_kernel<views><<<blocks, 128, 0, stream>>>(*buf, d_ctrl);
     };
-    if (B == 4) launch(std::integral_constant<int, 4>{});
-    else if (B == 2) launch(std::integral_constant<int, 2>{});
-    else launch(std::integral_constant<int, 1>{});
+    dispatch_views(B, launch);
     return cudaGetLastError();
 }
 
@@ -924,9 +912,9 @@ extern "C" int fast_gate_frequency_gradient(const lite_raster::fast::SessionBuff
                                             int B, cudaStream_t stream) {
     using namespace lite_raster::fast;
     constexpr int blocks = kGridStrideBlocks;
-    if (B == 4) gate_frequency_gradient_kernel<4><<<blocks, 128, 0, stream>>>(*buf, d_ctrl);
-    else if (B == 2) gate_frequency_gradient_kernel<2><<<blocks, 128, 0, stream>>>(*buf, d_ctrl);
-    else gate_frequency_gradient_kernel<1><<<blocks, 128, 0, stream>>>(*buf, d_ctrl);
+    dispatch_views(B, [&](auto views) {
+        gate_frequency_gradient_kernel<decltype(views)::value><<<blocks, 128, 0, stream>>>(*buf, d_ctrl);
+    });
     return cudaGetLastError();
 }
 

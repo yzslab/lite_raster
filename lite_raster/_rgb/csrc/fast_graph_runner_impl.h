@@ -279,7 +279,8 @@
                     "Step index outside the recorded workload");
         TORCH_CHECK(level_id >= 0 && level_id < levels_.size(), "Invalid RGB image level");
         const auto batch = cam_indices.size();
-        TORCH_CHECK(batch == 1 || batch == 2 || batch == kMaxViews, "Expected a batch of 1, 2 or 4 views");
+        TORCH_CHECK(batch == 1 || batch == 2 || batch == 4 || batch == kMaxViews, "Expected a batch of 1, 2, 4 or 8 views");
+        TORCH_CHECK(batch <= max_views_, "Batch exceeds session view capacity");
         TORCH_CHECK(sh_deg >= 0 && sh_deg <= 3, "SH degree must be in [0, 3]");
         const auto count = levels_[level_id].targets_u8.size();
         for (int camera : cam_indices)
@@ -429,7 +430,7 @@
         }
 
         uint64_t key = (uint64_t(level_id) & 7ull)
-                     | ((uint64_t(B) & 7ull) << 3)
+                     | (uint64_t(B / 2) << 3)
                      | ((uint64_t(sh_deg) & 3ull) << 6)
                      | ((uint64_t(collect_stats ? 1 : 0)) << 8)
                      | ((uint64_t(do_ema ? 1 : 0)) << 9)
@@ -718,7 +719,7 @@
         check_cu(instant_pack_grad(input.data_ptr<float>(), packed, B, W, H, s.grad_scale * view_factor,
                                   c10::cuda::getCurrentCUDAStream()), "pack_image_grad");
         sync_torch_to_main();
-        const uint64_t key = uint64_t(s.level_id) | (uint64_t(B) << 3) | (uint64_t(s.sh_deg) << 6)
+        const uint64_t key = uint64_t(s.level_id) | (uint64_t(B / 2) << 3) | (uint64_t(s.sh_deg) << 6)
             | (uint64_t(s.collect_stats) << 8) | (uint64_t(s.do_ema) << 9) | (uint64_t(s.freq_step) << 10)
             | (uint64_t(patch_rebind_graphs_ ? 0 : parameter_bank_) << 11)
             | (uint64_t(adam_active_grid_ && !patch_rebind_graphs_ ? adam_grid_blocks() : 0) << 12);

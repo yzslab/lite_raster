@@ -293,6 +293,7 @@ public:
     Tensor work_counter_, n_contrib_, max_contrib_, checkpoints_, out_px2_, dL_dpx2_;
 
     static constexpr int kMaxLevels = 8;  // The graph key reserves three bits for the level.
+    const int max_views_;
     const int max_width_;
     const int max_height_;
     bool allow_pair_growth_ = false;
@@ -310,9 +311,10 @@ public:
         return ((capacity + 31) / 32) * 32;
     }
 
-    FastRgbSessionImpl(int capacity, int max_W, int max_H, int init_pair_cap)
+    FastRgbSessionImpl(int capacity, int max_W, int max_H, int init_pair_cap, int max_views)
         : cap_(round_capacity(capacity)), exp_stride_(cap_ / 32), moment_stride_(cap_),
-          max_width_(max_W), max_height_(max_H) {
+          max_views_(max_views), max_width_(max_W), max_height_(max_H) {
+        TORCH_CHECK(max_views == 4 || max_views == kMaxViews, "Expected capacity for 4 or 8 views");
         TORCH_CHECK(max_W > 0 && max_H > 0 && int64_t(max_W) * max_H <= INT32_MAX / (3 * kMaxViews),
                     "Invalid maximum image dimensions");
         TORCH_CHECK(init_pair_cap > 0, "Initial intersection capacity must be positive");
@@ -408,23 +410,23 @@ public:
         axis_ov_ops_ = at::empty({cap_}, opts);
         axis_counts_ = at::zeros({2}, opts.dtype(at::kInt));
 
-        splats_ = at::empty({int64_t(kMaxViews) * cap_ * 8}, opts.dtype(at::kInt));
+        splats_ = at::empty({int64_t(max_views_) * cap_ * 8}, opts.dtype(at::kInt));
         vis_bits_ = at::zeros({cap_}, opts.dtype(at::kByte));
-        clamp_bits_ = at::zeros({int64_t(kMaxViews) * cap_}, opts.dtype(at::kByte));
-        z_view_ = at::empty({int64_t(kMaxViews) * cap_}, opts);
+        clamp_bits_ = at::zeros({int64_t(max_views_) * cap_}, opts.dtype(at::kByte));
+        z_view_ = at::empty({int64_t(max_views_) * cap_}, opts);
         d_vis_counts_ = at::zeros({kMaxViews}, opts.dtype(at::kInt));
 #ifdef LITE_PARITY_COMPRESS_PROJECTED_GRADIENTS
-        d_packed_ = compressible_tensor({int64_t(kMaxViews) * cap_, 8}, opts, true);
+        d_packed_ = compressible_tensor({int64_t(max_views_) * cap_, 8}, opts, true);
 #else
-        d_packed_ = at::zeros({int64_t(kMaxViews) * cap_, 8}, opts);
+        d_packed_ = at::zeros({int64_t(max_views_) * cap_, 8}, opts);
 #endif
         d_opacity_ = at::zeros({cap_}, opts);
 #ifdef LITE_PARITY_COMPRESS_PROJECTED_GRADIENTS
-        d_absgrad_ = compressible_tensor({int64_t(kMaxViews) * cap_, 2}, opts, true);
+        d_absgrad_ = compressible_tensor({int64_t(max_views_) * cap_, 2}, opts, true);
 #else
-        d_absgrad_ = at::zeros({int64_t(kMaxViews) * cap_, 2}, opts);
+        d_absgrad_ = at::zeros({int64_t(max_views_) * cap_, 2}, opts);
 #endif
-        freq_max_t_ = at::zeros({int64_t(kMaxViews) * cap_}, opts);
+        freq_max_t_ = at::zeros({int64_t(max_views_) * cap_}, opts);
 
         large_tasks_ = at::empty({large_cap_ * 12}, opts.dtype(at::kInt));
         d_pair_count_ = at::zeros({1}, opts.dtype(at::kInt));
@@ -440,7 +442,7 @@ public:
 
         const int tw = (max_W + px2::kTileW - 1) / px2::kTileW;
         const int th = (max_H + px2::kTileH - 1) / px2::kTileH;
-        max_tiles_ = std::max(32768, kMaxViews * tw * th + 64);
+        max_tiles_ = std::max(32768, max_views_ * tw * th + 64);
         tile_ranges_ = at::empty({max_tiles_, 2}, opts.dtype(at::kInt));
         tile_bucket_off_ = at::empty({max_tiles_ + 1}, opts.dtype(at::kInt));
         split_first_ = at::empty({max_tiles_}, opts.dtype(at::kInt));
@@ -448,9 +450,9 @@ public:
 
         const int px2_h = px2::px2_rows(max_H);
         max_pixels_ = px2_h * max_W;
-        out_px2_ = at::empty({kMaxViews, 3, px2_h, max_W, 2}, opts.dtype(at::kHalf));
-        dL_dpx2_ = at::empty({kMaxViews, 3, px2_h, max_W, 2}, opts.dtype(at::kHalf));
-        n_contrib_ = at::empty({kMaxViews, 2 * max_pixels_}, opts.dtype(at::kInt));
+        out_px2_ = at::empty({max_views_, 3, px2_h, max_W, 2}, opts.dtype(at::kHalf));
+        dL_dpx2_ = at::empty({max_views_, 3, px2_h, max_W, 2}, opts.dtype(at::kHalf));
+        n_contrib_ = at::empty({max_views_, 2 * max_pixels_}, opts.dtype(at::kInt));
 
         ensure_pair_capacity(std::max(init_pair_cap, cap_));
     }
@@ -690,7 +692,7 @@ public:
     void configure_epoch_gradients(bool enabled) {
         TORCH_CHECK(graph_launches_ == 0, "Configure the gradient workspace before training");
         if (enabled) {
-            gradient_epoch_ = at::zeros({int64_t(kMaxViews) * cap_}, means_.options().dtype(at::kInt));
+            gradient_epoch_ = at::zeros({int64_t(max_views_) * cap_}, means_.options().dtype(at::kInt));
             sync_torch_to_main();
         } else {
             gradient_epoch_ = Tensor();
@@ -872,7 +874,7 @@ public:
         TORCH_CHECK(graph_launches_ == 0, "Configure camera projection before training");
         separate_projection_cameras_ = enabled;
         if (enabled || packed_visibility)
-            vis_words_ = at::empty({kMaxViews, exp_stride_}, means_.options().dtype(at::kInt));
+            vis_words_ = at::empty({max_views_, exp_stride_}, means_.options().dtype(at::kInt));
         else
             vis_words_ = Tensor();
     }
@@ -897,8 +899,8 @@ public:
         TORCH_CHECK(graph_launches_ == 0, "Configure projection format before training");
         if (enabled) {
             const auto options = means_.options().dtype(at::kInt);
-            compact_geometry_ = at::empty({int64_t(kMaxViews) * cap_, 4}, options);
-            compact_color_ = at::empty({int64_t(kMaxViews) * cap_, 2}, options);
+            compact_geometry_ = at::empty({int64_t(max_views_) * cap_, 4}, options);
+            compact_color_ = at::empty({int64_t(max_views_) * cap_, 2}, options);
             sync_torch_to_main();
         } else {
             compact_geometry_ = Tensor();
@@ -1649,8 +1651,9 @@ PYBIND11_MODULE(_lite_raster_fast_session_image, m) {
 PYBIND11_MODULE(_lite_raster_fast_session, m) {
     pybind11::class_<FastRgbSessionImpl>(m, "FastRgbSession")
 #endif
-        .def(pybind11::init<int, int, int, int>(),
-             pybind11::arg("capacity"), pybind11::arg("max_W"), pybind11::arg("max_H"), pybind11::arg("init_pair_cap") = 2097152)
+        .def(pybind11::init<int, int, int, int, int>(),
+             pybind11::arg("capacity"), pybind11::arg("max_W"), pybind11::arg("max_H"), pybind11::arg("init_pair_cap") = 2097152,
+             pybind11::arg("max_views") = 4)
         .def("warmup", &FastRgbSessionImpl::warmup)
         .def("configure_frequency", &FastRgbSessionImpl::configure_frequency)
         .def("export_probe_slots", &FastRgbSessionImpl::export_probe_slots)
