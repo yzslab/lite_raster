@@ -1,5 +1,7 @@
 """Bucket replay specialization and checkpoint storage."""
 import ctypes as ct
+import threading
+import weakref
 from typing import NamedTuple
 
 import torch
@@ -41,10 +43,81 @@ def can_skip_alpha_adjoint(channels, flags):
     return channels == 3 and bool(flags & 4) and bool(flags & 128)
 
 
-def allocate(xy, ids, width, height, flags, channels, options, tile=DEFAULT_TILE):
+class _WorkspaceLease:
+    __slots__ = ("workspace", "counter", "_released")
+
+    def __init__(self, workspace, counter):
+        self.workspace = workspace
+        self.counter = counter
+        self._released = False
+
+    def __del__(self):
+        self.release()
+
+    def release(self):
+        if not self._released:
+            self._released = True
+            self.workspace.release()
+
+
+class _BucketWorkspace:
+    """Single-in-flight reusable scratch storage for one (device, stream)."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.in_flight = False
+        self.buffers = {}
+        self.counter = None
+
+    def try_acquire(self):
+        with self.lock:
+            if self.in_flight:
+                return False
+            self.in_flight = True
+            return True
+
+    def __del__(self):
+        self.release()
+
+    def release(self):
+        with self.lock:
+            self.in_flight = False
+
+    def reserve(self, key, numel, device, dtype, shape):
+        buf = self.buffers.get(key)
+        if buf is None or buf.dtype != dtype or buf.device != device or buf.numel() < numel:
+            cap = max(numel, (buf.numel() + (buf.numel() >> 1)) if buf is not None and buf.dtype == dtype and buf.device == device else numel)
+            cap = ((cap + 4095) // 4096) * 4096
+            buf = torch.empty(cap, dtype=dtype, device=device)
+            self.buffers[key] = buf
+        return buf[:numel].view(shape)
+
+    def get_counter(self, device):
+        if self.counter is None or self.counter.device != device:
+            self.counter = torch.empty((), dtype=torch.int32, device=device)
+        return self.counter
+
+
+_WORKSPACES = {}
+_WORKSPACES_LOCK = threading.Lock()
+
+
+def _get_workspace(device):
+    stream = torch.cuda.current_stream(device)
+    key = (device.index, stream.cuda_stream)
+    with _WORKSPACES_LOCK:
+        ws = _WORKSPACES.get(key)
+        if ws is None:
+            ws = _BucketWorkspace()
+            _WORKSPACES[key] = ws
+        return ws
+
+
+def allocate(xy, ids, width, height, flags, channels, options, tile=DEFAULT_TILE, *, with_lease=False):
     tile_w, tile_h = tile
     area = tile_w * tile_h
-    tiles = ((width - 1) // tile_w + 1) * ((height - 1) // tile_h + 1) * (xy.shape[0] if xy.ndim == 3 else 1)
+    cameras = xy.shape[0] if xy.ndim == 3 else 1
+    tiles = ((width - 1) // tile_w + 1) * ((height - 1) // tile_h + 1) * cameras
     slots = ids.numel() // options.size
     rgb = rgb_specialization(channels, flags)
     task_slots = slots + tiles
@@ -53,25 +126,61 @@ def allocate(xy, ids, width, height, flags, channels, options, tile=DEFAULT_TILE
     fields = 1 if channels > 8 else 1 + channels + bool(flags & 1) + bool(flags & 4) + 3 * bool(flags & 16)
     if flags & (2 | 64 | 256):
         fields += 1 + bool(flags & 2) + bool(flags & 64)
-    states = torch.empty((slots, area, fields), device=xy.device,
-                         dtype=torch.float16 if rgb and options.half_cache else torch.float32)
-    tasks = torch.empty(task_slots, dtype=torch.int32, device=xy.device)
-    packed = None
-    if rgb:
-        packed = options.packed if options.packed is not None else xy.new_empty((xy.numel() // 2, 12))
-        if packed.shape != (xy.numel()//2,12) or packed.device != xy.device or packed.dtype != xy.dtype or not packed.is_contiguous():
+    state_dtype = torch.float16 if rgb and options.half_cache else torch.float32
+    use_lpt = options.lpt and (rgb or cameras == 1) and tiles <= 32768 and ids.numel() >= 64 * tiles
+
+    lease = None
+    ws = None
+    if with_lease and not torch.cuda.is_current_stream_capturing():
+        candidate = _get_workspace(xy.device)
+        if candidate.try_acquire():
+            ws = candidate
+            lease = _WorkspaceLease(ws, ws.get_counter(xy.device))
+
+    try:
+        if ws is not None:
+            states = ws.reserve("states", slots * area * fields, xy.device, state_dtype, (slots, area, fields))
+            tasks = ws.reserve("tasks", task_slots, xy.device, torch.int32, (task_slots,))
+            order = ws.reserve("order", tiles, xy.device, torch.int32, (tiles,)) if use_lpt else None
+            exponents = (ws.reserve("exponents", slots * area, xy.device, torch.int8, (slots, area))
+                         if rgb and options.half_cache else None)
+            if rgb:
+                if options.packed is not None:
+                    packed = options.packed
+                else:
+                    rows = xy.numel() // 2
+                    packed = ws.reserve("packed", rows * 12, xy.device, xy.dtype, (rows, 12))
+            else:
+                packed = None
+        else:
+            states = torch.empty((slots, area, fields), device=xy.device, dtype=state_dtype)
+            tasks = torch.empty(task_slots, dtype=torch.int32, device=xy.device)
+            packed = (options.packed if options.packed is not None else xy.new_empty((xy.numel() // 2, 12))) if rgb else None
+            order = torch.empty(tiles, dtype=torch.int32, device=xy.device) if use_lpt else None
+            exponents = torch.empty((slots, area), dtype=torch.int8, device=xy.device) if rgb and options.half_cache else None
+        if rgb and (packed.shape != (xy.numel() // 2, 12) or packed.device != xy.device
+                    or packed.dtype != xy.dtype or not packed.is_contiguous()):
             raise ValueError("Invalid prepacked RGB bucket attributes")
-    order = torch.empty(tiles, dtype=torch.int32, device=xy.device) if options.lpt and tiles <= 32768 and ids.numel() >= 64*tiles else None
-    exponents = torch.empty((slots,area), dtype=torch.int8, device=xy.device) if rgb and options.half_cache else None
-    return states, tasks, packed, order, exponents
+    except BaseException:
+        if lease is not None:
+            lease.release()
+        raise
+
+    result = (states, tasks, packed, order, exponents)
+    if with_lease:
+        return result, lease
+    return result
 
 
-def launch(args, xy, channels, flags, cache, options, backward, tile=DEFAULT_TILE):
+def launch(args, xy, channels, flags, cache, options, backward, tile=DEFAULT_TILE, *, counter=None):
     states, tasks, packed, order, exponents = cache
     rgb = packed is not None
     rows = xy.numel() // 2 if not backward and options.packed is None else 0
-    counter = torch.empty((), dtype=torch.int32, device=xy.device) if backward else None
-    suffix = xy.new_empty(states.shape[:2]) if backward and channels>8 else None
+    if backward:
+        counter = torch.empty((), dtype=torch.int32, device=xy.device) if counter is None else counter
+    else:
+        counter = None
+    suffix = xy.new_empty(states.shape[:2]) if backward and channels > 8 else None
     data = BucketArgs(args, pointer(states), pointer(tasks), pointer(packed), rows, pointer(order), pointer(exponents),
                       pointer(counter), pointer(suffix))
     source = "bucket_rgb" if rgb else "bucket_maps"

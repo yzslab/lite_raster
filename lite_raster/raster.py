@@ -87,7 +87,7 @@ class ReproducibleWorkspace:
 
 
 def _run(inputs, outputs, cache, spec, upstream=(), grads=(), absolute=None, moments=None, candidates=None,
-         max_transmittance=None, blend_weight=None, reduction=()):
+         max_transmittance=None, blend_weight=None, reduction=(), bucket_counter=None):
     width, height, flags, backward_impl, *extra = spec
     bucket_options = extra[0] if extra else _bucket.BucketOptions()
     tile = extra[2] if len(extra) > 2 else DEFAULT_TILE
@@ -115,7 +115,8 @@ def _run(inputs, outputs, cache, spec, upstream=(), grads=(), absolute=None, mom
         if blend_weight is not None:
             flags |= CHUNK_BLEND_WEIGHT
         if backward_impl == "bucket":
-            _bucket.launch(args, xy, colors.shape[-1], flags, cache[7:], bucket_options, bool(grads), tile)
+            _bucket.launch(args, xy, colors.shape[-1], flags, cache[7:], bucket_options, bool(grads), tile,
+                           counter=bucket_counter)
             return
         source = _BACKWARD_SOURCES[backward_impl] if grads else "raster"
         channels = 0 if source == "chunk_backward" and upstream[0] is None else colors.shape[-1]
@@ -195,9 +196,23 @@ class _Raster(torch.autograd.Function):
             torch.zeros(xy.shape[:-1], device=xy.device, dtype=torch.bool) if f & Mode.HIT else None,
         )
         hit = cache[-1]
+        bucket_lease = None
         if impl == "bucket":
-            cache += _bucket.allocate(xy, ids, w, h, f, colors.shape[-1], bucket_options, tile)
-        _run(inputs, outputs, cache, (w, h, f, impl, bucket_options, flat_gradients, tile, *ctx.tile_order))
+            reuse = bool(getattr(ctx, "_reuse_bucket", False)
+                         or (torch.is_grad_enabled() and any(getattr(ctx, "needs_input_grad", ())[:8])))
+            if reuse:
+                allocated, bucket_lease = _bucket.allocate(xy, ids, w, h, f, colors.shape[-1], bucket_options, tile,
+                                                           with_lease=True)
+                cache += allocated
+            else:
+                cache += _bucket.allocate(xy, ids, w, h, f, colors.shape[-1], bucket_options, tile)
+        try:
+            _run(inputs, outputs, cache, (w, h, f, impl, bucket_options, flat_gradients, tile, *ctx.tile_order))
+        except BaseException:
+            if bucket_lease is not None:
+                bucket_lease.release()
+            raise
+        ctx.bucket_lease = bucket_lease
         ctx.reproducible = bool(reduction)
         if ctx.reproducible:
             slots, ends, ctx.workspace = reduction
@@ -289,8 +304,15 @@ class _Raster(torch.autograd.Function):
         moments = xy.new_zeros((*xy.shape[:-1], 6)) if collect_moments else None
         max_t = xy.new_zeros(xy.shape[:-1]) if collect_max_t else None
         weight = xy.new_zeros(xy.shape[:-1]) if collect_weight else None
-        _run(inputs, outputs, cache, (width, height, flags, impl, bucket_options, flat_gradients, tile, *ctx.tile_order), upstream, grads, absolute, moments,
-             candidates if abs_only else None, max_t, weight, reduction)
+        bucket_lease = getattr(ctx, "bucket_lease", None)
+        ctx.bucket_lease = None
+        try:
+            _run(inputs, outputs, cache, (width, height, flags, impl, bucket_options, flat_gradients, tile, *ctx.tile_order), upstream, grads, absolute, moments,
+                 candidates if abs_only else None, max_t, weight, reduction,
+                 bucket_counter=bucket_lease.counter if bucket_lease is not None else None)
+        finally:
+            if bucket_lease is not None:
+                bucket_lease.release()
         if max_t is not None:
             previous = getattr(xy, "max_transmittance", None)
             xy.max_transmittance = max_t if previous is None else torch.maximum(previous, max_t)

@@ -191,6 +191,8 @@ def compiled_path(source, cc, channels=0, flags=0, variant=(), *, tile=DEFAULT_T
         options += [f"-DBUCKET_SIZE={size}", f"-DHALF_MODE={5 if half else 0}",
                     f"-DHALF_CACHE={2 if compressed else 0}", "-DLOG_GRAD=1",
                     "-DFAST_RCP=1", "-DREGION_MASK=1"]
+        if source == "bucket_rgb" and not half and cc >= 80 and tile == DEFAULT_TILE:
+            options += ["-DWARP_GROUP=2", "-DBUCKET_MAX_BLOCKS=768"]
         if alpha and alpha[0] != .999:
             options.append(f"-DLITE_RASTER_ALPHA_CAP={alpha[0]}f")
     elif source == "joint_loss" and variant == ("ssim3",):

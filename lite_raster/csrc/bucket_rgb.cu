@@ -13,6 +13,9 @@
 #ifndef WARP_GROUP
 #define WARP_GROUP 1
 #endif
+#ifndef BUCKET_MAX_BLOCKS
+#define BUCKET_MAX_BLOCKS (WARP_GROUP > 1 ? 768 : 512)
+#endif
 #ifndef HALF_CACHE
 #define HALF_CACHE 0
 #endif
@@ -549,9 +552,9 @@ __device__ __forceinline__ float reciprocal(float v) {
 }
 
 template<bool Abs> __device__ __forceinline__ void replay_bucket(
-    BucketArgs data,int task,int task_count,int tile_w,int tile_h,Splat (*splats)[32],float2 (*radii)[32]) {
+    BucketArgs data,int task,int region,int task_count,int tile_w,int tile_h,Splat (*splats)[32],float2 (*radii)[32]) {
     Args a=data.raster;
-    const int lane=threadIdx.x,warp=threadIdx.y,region=warp%Group;
+    const int lane=threadIdx.x,warp=threadIdx.y;
     if (task>=task_count)
         return;
     const int tile=data.tasks[task];
@@ -737,12 +740,13 @@ template<bool Abs> __device__ __forceinline__ void replay_bucket(
 template<bool Abs> __global__ void bucket_backward(BucketArgs data,int task_count,int tile_w,int tile_h) {
     __shared__ Splat splats[Warps][32];
     __shared__ float2 radii[Warps][32];
+    const int total_work=task_count*Group;
     for (;;) {
-        int task=threadIdx.x==0?atomicAdd(data.counter,1):0;
-        task=__shfl_sync(All,task,0);
-        if (task>=task_count)
+        int work=threadIdx.x==0?atomicAdd(data.counter,1):0;
+        work=__shfl_sync(All,work,0);
+        if (work>=total_work)
             return;
-        replay_bucket<Abs>(data,task,task_count,tile_w,tile_h,splats,radii);
+        replay_bucket<Abs>(data,work/Group,work%Group,task_count,tile_w,tile_h,splats,radii);
     }
 }
 
@@ -785,7 +789,7 @@ extern "C" int bucket_launch(const BucketArgs *data,cudaStream_t stream,bool bac
         const int tasks=a.count/BucketSize+w*h*a.cameras;
         const auto status=cudaMemsetAsync(data->counter,0,sizeof(int),stream);
         if (status!=cudaSuccess) return status;
-        const int blocks=min((tasks-1)/(Warps/Group)+1,512);
+        const int blocks=min((tasks*Group-1)/Warps+1,BUCKET_MAX_BLOCKS);
         if (a.absgrad)
             bucket_backward<true><<<blocks,dim3(32,Warps),0,stream>>>(*data,tasks,w,h);
         else
