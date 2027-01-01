@@ -29,6 +29,7 @@ _INCLUDES = {
                    "projection_api.h", "bucket_packed.cuh", "px2_common.cuh"),
     "planar_adam_ops": ("planar_adam.cuh", "rounding.cuh"),
     "handhold_geometry_loss": (),
+    "plane_ncc": (),
     "visibility_weights": (),
     "stable_sampling": (),
     "raster": ("raster_args.cuh", "bucket_order.cuh"),
@@ -213,7 +214,7 @@ def compiled_path(source, cc, channels=0, flags=0, variant=(), *, tile=DEFAULT_T
     digest = hashlib.sha256()
     digest.update(_version(nvcc))
     digest.update(_version(str(host)))
-    if source in ("fused_projection", "intersections", "joint_loss"):
+    if source in ("fused_projection", "intersections", "joint_loss", "plane_ncc"):
         options.append("--use_fast_math")
     if source in ("depth_normal", "handhold_geometry_loss"):
         options.append("--fmad=false")

@@ -104,6 +104,21 @@ def library(source, cc, channels=0, flags=0, variant=(), *, tile=DEFAULT_TILE, f
         lib.encode_offsets.argtypes = [P, ct.c_int, P, ct.c_int, P]
     elif source == "handhold_geometry_loss":
         lib.handhold_pixel_loss.argtypes = [P] * 8 + [ct.c_int] + [ct.c_float] * 3 + [ct.c_bool, ct.c_bool, P]
+    elif source == "plane_ncc":
+        lib.fast_plane_ncc_fwd.argtypes = [
+            *([P] * 13), ct.c_int, ct.c_int, ct.c_int, ct.c_int,
+            ct.c_float, ct.c_float, ct.c_int, ct.c_int, ct.c_int, ct.c_int, P,
+        ]
+        lib.fast_plane_ncc_fwd.restype = ct.c_int
+        lib.fast_plane_ncc_bwd.argtypes = [*([P] * 5), ct.c_int, ct.c_int, P]
+        lib.fast_plane_ncc_bwd.restype = ct.c_int
+        lib.fast_plane_ncc_fwd_stride2.argtypes = [
+            *([P] * 14), ct.c_int, ct.c_int, ct.c_int, ct.c_int,
+            ct.c_float, ct.c_float, ct.c_int, ct.c_int, ct.c_int, ct.c_int, P,
+        ]
+        lib.fast_plane_ncc_fwd_stride2.restype = ct.c_int
+        lib.fast_plane_ncc_bwd_stride2.argtypes = [*([P] * 6), ct.c_int, ct.c_int, P]
+        lib.fast_plane_ncc_bwd_stride2.restype = ct.c_int
     elif source == "visibility_weights":
         lib.visibility_weights.argtypes = [P] * 9 + [ct.c_int] * 6 + [ct.c_bool, P]
     elif source == "stable_sampling":

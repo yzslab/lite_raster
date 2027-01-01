@@ -526,10 +526,227 @@ public:
         clear_graphs();
     }
 
+    int capacity() const { return cap_; }
+
+    void ensure_gaussian_capacity(int min_cap) {
+        if (min_cap <= cap_) return;
+        const int64_t max_cap = (int64_t(INT32_MAX) / kMaxViews - 31) & ~int64_t(31);
+        TORCH_CHECK(min_cap <= max_cap, "Gaussian capacity exceeds supported range");
+        int64_t target = cap_;
+        while (target < min_cap) {
+            const int64_t next = (target < 2097152) ? (target * 2) : (target + target / 2);
+            target = (next > target) ? std::min(next, max_cap) : max_cap;
+        }
+        const int new_cap = round_capacity(static_cast<int>(target));
+        const int new_exp_stride = new_cap / 32;
+        const int old_exp_blocks = (n_ > 0) ? sh_block_count(n_) : 0;
+        const int next_moment_stride = compact_moment_stride_ ? moment_stride_ : new_cap;
+        const int probe_used = probe_slots_.defined() ? probe_slots_used_ : n_;
+
+        c10::cuda::CUDAGuard guard(means_.device());
+        cudaStream_t st = c10::cuda::getCurrentCUDAStream();
+        if (main_stream_) check_cu(cudaStreamSynchronize(main_stream_), "grow_sync_main");
+        if (side_stream_) check_cu(cudaStreamSynchronize(side_stream_), "grow_sync_side");
+        if (clear_stream_) check_cu(cudaStreamSynchronize(clear_stream_), "grow_sync_clear");
+#ifdef LITE_RASTER_IMAGE_PIPELINE
+        if (image_deferred_ && image_torch_stream_) check_cu(cudaStreamSynchronize(image_torch_stream_), "grow_sync_img");
+#endif
+        check_cu(cudaStreamSynchronize(st), "grow_sync_torch");
+        clear_graphs();
+
+        auto opts = means_.options();
+        auto ema_opts = opts.dtype(ema_scales_.scalar_type());
+        const int16_t init_ep = static_cast<int16_t>(
+            static_cast<uint16_t>(static_cast<uint8_t>(int8_t(-126)))
+            | (static_cast<uint16_t>(static_cast<uint8_t>(int8_t(-126))) << 8));
+
+        auto grow_rows = [&](Tensor& t, std::initializer_list<int64_t> shape, int64_t keep_rows,
+                             c10::TensorOptions t_opts) {
+            Tensor next = at::zeros(shape, t_opts);
+            if (keep_rows > 0) next.narrow(0, 0, keep_rows).copy_(t.narrow(0, 0, keep_rows));
+            t = std::move(next);
+        };
+        auto grow_full = [&](Tensor& t, std::initializer_list<int64_t> shape, const at::Scalar& fill,
+                             int64_t keep_rows, c10::TensorOptions t_opts) {
+            Tensor next = at::full(shape, fill, t_opts);
+            if (keep_rows > 0) next.narrow(0, 0, keep_rows).copy_(t.narrow(0, 0, keep_rows));
+            t = std::move(next);
+        };
+
+        // Release transient scratch buffers first to minimize peak VRAM during reallocation.
+        means_tmp_ = Tensor();
+        scales_tmp_ = Tensor();
+        rotations_tmp_ = Tensor();
+        opacities_tmp_ = Tensor();
+        sh_dc_tmp_ = Tensor();
+        sh_rest_tmp_ = Tensor();
+        geom_mv_tmp_ = Tensor();
+        geom_exp_tmp_ = Tensor();
+        sh_mv_tmp_ = Tensor();
+        sh_exp_tmp_ = Tensor();
+        morton_idx_a_ = Tensor();
+        morton_idx_b_ = Tensor();
+        morton_temp_ = Tensor();
+        xyz_grad_tmp_ = Tensor();
+        xyz_abs_tmp_ = Tensor();
+        denom_tmp_ = Tensor();
+        ever_vis_tmp_ = Tensor();
+        moment_start_tmp_ = Tensor();
+        view_cnt_tmp_ = Tensor();
+        max_eta_tmp_ = Tensor();
+        eta_high_tmp_ = Tensor();
+        eta_low_tmp_ = Tensor();
+        probe_seen_tmp_ = Tensor();
+        probe_high_tmp_ = Tensor();
+        probe_loss_tmp_ = Tensor();
+        probe_slots_tmp_ = Tensor();
+        axis_raw_src_ = Tensor();
+        axis_ov_means_ = Tensor();
+        axis_ov_scales_ = Tensor();
+        axis_ov_ops_ = Tensor();
+        splats_ = Tensor();
+        vis_bits_ = Tensor();
+        clamp_bits_ = Tensor();
+        z_view_ = Tensor();
+        d_packed_ = Tensor();
+        d_opacity_ = Tensor();
+        d_absgrad_ = Tensor();
+        freq_max_t_ = Tensor();
+        const bool had_vis_words = vis_words_.defined();
+        const bool had_grad_epoch = gradient_epoch_.defined();
+        const bool had_compact_geom = compact_geometry_.defined();
+        const bool had_compact_color = compact_color_.defined();
+        vis_words_ = Tensor();
+        gradient_epoch_ = Tensor();
+        compact_geometry_ = Tensor();
+        compact_color_ = Tensor();
+
+        // Grow and preserve live parameters, moments, EMA, and stats one tensor at a time.
+        grow_rows(means_, {new_cap, 3}, n_, opts);
+        grow_rows(scales_, {new_cap, 3}, n_, opts);
+        grow_rows(rotations_, {new_cap, 4}, n_, opts);
+        grow_rows(opacities_, {new_cap}, n_, opts);
+        grow_rows(sh_dc_, {new_cap, 3}, n_, opts);
+        grow_rows(sh_rest_, {new_exp_stride, sizeof(ShRestBlock)}, old_exp_blocks, opts.dtype(at::kByte));
+
+        {
+            Tensor next_gmv = at::zeros({kGeomChannels, new_cap}, opts.dtype(at::kShort));
+            if (n_ > 0) {
+                if (compact_moment_stride_) {
+                    const size_t bytes = size_t(kGeomChannels) * size_t(moment_stride_) * sizeof(int16_t);
+                    check_cu(cudaMemcpyAsync(next_gmv.data_ptr<int16_t>(), geom_mv_.data_ptr<int16_t>(),
+                                             bytes, cudaMemcpyDeviceToDevice, st), "grow_gmv_compact");
+                } else {
+                    for (int ch = 0; ch < kGeomChannels; ++ch) {
+                        check_cu(cudaMemcpyAsync(
+                            next_gmv.data_ptr<int16_t>() + int64_t(ch) * next_moment_stride,
+                            geom_mv_.data_ptr<int16_t>() + int64_t(ch) * moment_stride_,
+                            size_t(n_) * sizeof(int16_t), cudaMemcpyDeviceToDevice, st), "grow_gmv");
+                    }
+                }
+            }
+            geom_mv_ = std::move(next_gmv);
+        }
+        grow_full(geom_exp_, {new_exp_stride, kGeomExpStride}, init_ep, old_exp_blocks, opts.dtype(at::kShort));
+        grow_rows(sh_mv_, {new_exp_stride, kShPlanes, kShBlockSize}, old_exp_blocks, opts.dtype(at::kInt));
+        if (fast_sh_moment_exponent_bytes() == 4) {
+            grow_full(sh_exp_, {new_exp_stride, kShExpStride}, int32_t(0x82828282u), old_exp_blocks, opts.dtype(at::kInt));
+        } else {
+            grow_full(sh_exp_, {new_exp_stride, kShExpStride}, init_ep, old_exp_blocks, opts.dtype(at::kShort));
+        }
+
+        grow_rows(ema_scales_, {new_cap, 3}, n_, ema_opts);
+        grow_rows(ema_opacities_, {new_cap}, n_, ema_opts);
+        grow_rows(xyz_grad_accum_, {new_cap}, n_, opts);
+        grow_rows(xyz_grad_accum_abs_, {new_cap}, n_, opts);
+        grow_rows(denom_, {new_cap}, n_, opts.dtype(at::kInt));
+        grow_rows(ever_visible_, {new_cap}, n_, opts.dtype(at::kByte));
+        grow_rows(moment_start_, {new_cap}, n_, opts.dtype(at::kInt));
+        grow_rows(accum_view_count_, {new_cap}, n_, opts);
+        grow_rows(max_eta_3ch_, {new_cap, 3}, n_, opts);
+        grow_rows(eta_high_count_, {new_cap}, n_, opts);
+        grow_rows(eta_low_count_, {new_cap}, n_, opts);
+        grow_rows(probe_seen_, {new_cap, 27}, probe_used, opts.dtype(at::kShort));
+        grow_rows(probe_high_, {new_cap, 27}, probe_used, opts.dtype(at::kShort));
+        grow_rows(probe_loss_, {new_cap, 27}, probe_used, opts);
+        if (probe_slots_.defined()) {
+            Tensor next_slots = at::arange(new_cap, probe_slots_.options());
+            if (n_ > 0) next_slots.narrow(0, 0, n_).copy_(probe_slots_.narrow(0, 0, n_));
+            probe_slots_ = std::move(next_slots);
+            probe_slots_tmp_ = at::empty_like(probe_slots_);
+        }
+
+        // Reallocate transient scratch & rasterizer workspace buffers at new_cap.
+        means_tmp_ = at::empty_like(means_);
+        scales_tmp_ = at::empty_like(scales_);
+        rotations_tmp_ = at::empty_like(rotations_);
+        opacities_tmp_ = at::empty_like(opacities_);
+        sh_dc_tmp_ = at::empty_like(sh_dc_);
+        sh_rest_tmp_ = at::zeros_like(sh_rest_);
+        geom_mv_tmp_ = at::empty_like(geom_mv_);
+        geom_exp_tmp_ = at::empty_like(geom_exp_);
+        sh_mv_tmp_ = at::empty_like(sh_mv_);
+        sh_exp_tmp_ = at::empty_like(sh_exp_);
+        morton_idx_a_ = at::empty({new_cap}, opts.dtype(at::kInt));
+        morton_idx_b_ = at::empty({new_cap}, opts.dtype(at::kInt));
+        size_t mbytes = 0;
+        check_cu(fast_morton_sort_indices(nullptr, new_cap, nullptr, &mbytes,
+                                          nullptr, nullptr, nullptr, nullptr, nullptr), "morton_bytes");
+        morton_temp_ = at::empty({static_cast<int64_t>(mbytes)}, opts.dtype(at::kByte));
+
+        xyz_grad_tmp_ = at::empty({new_cap}, opts);
+        xyz_abs_tmp_ = at::empty({new_cap}, opts);
+        denom_tmp_ = at::empty({new_cap}, opts.dtype(at::kInt));
+        ever_vis_tmp_ = at::empty({new_cap}, opts.dtype(at::kByte));
+        moment_start_tmp_ = at::empty({new_cap}, opts.dtype(at::kInt));
+        view_cnt_tmp_ = at::empty({new_cap}, opts);
+        max_eta_tmp_ = at::empty({new_cap, 3}, opts);
+        eta_high_tmp_ = at::empty({new_cap}, opts);
+        eta_low_tmp_ = at::empty({new_cap}, opts);
+        probe_tmp_cap_ = swap_rebind_stats_ ? new_cap : std::min(new_cap, 1600000);
+        probe_seen_tmp_ = at::empty({probe_tmp_cap_, 27}, opts.dtype(at::kShort));
+        probe_high_tmp_ = at::empty({probe_tmp_cap_, 27}, opts.dtype(at::kShort));
+        probe_loss_tmp_ = at::empty({probe_tmp_cap_, 27}, opts);
+        axis_raw_src_ = at::empty({int64_t(new_cap) * 2}, opts.dtype(at::kInt));
+        axis_ov_means_ = at::empty({new_cap, 3}, opts);
+        axis_ov_scales_ = at::empty({new_cap, 3}, opts);
+        axis_ov_ops_ = at::empty({new_cap}, opts);
+
+        splats_ = at::empty({int64_t(max_views_) * new_cap * 8}, opts.dtype(at::kInt));
+        vis_bits_ = at::zeros({new_cap}, opts.dtype(at::kByte));
+        clamp_bits_ = at::zeros({int64_t(max_views_) * new_cap}, opts.dtype(at::kByte));
+        z_view_ = at::empty({int64_t(max_views_) * new_cap}, opts);
+#ifdef LITE_PARITY_COMPRESS_PROJECTED_GRADIENTS
+        d_packed_ = compressible_tensor({int64_t(max_views_) * new_cap, 8}, opts, true);
+#else
+        d_packed_ = at::zeros({int64_t(max_views_) * new_cap, 8}, opts);
+#endif
+        d_opacity_ = at::zeros({new_cap}, opts);
+#ifdef LITE_PARITY_COMPRESS_PROJECTED_GRADIENTS
+        d_absgrad_ = compressible_tensor({int64_t(max_views_) * new_cap, 2}, opts, true);
+#else
+        d_absgrad_ = at::zeros({int64_t(max_views_) * new_cap, 2}, opts);
+#endif
+        freq_max_t_ = at::zeros({int64_t(max_views_) * new_cap}, opts);
+        if (had_vis_words) vis_words_ = at::empty({max_views_, new_exp_stride}, opts.dtype(at::kInt));
+        if (had_grad_epoch) gradient_epoch_ = at::zeros({int64_t(max_views_) * new_cap}, opts.dtype(at::kInt));
+        if (had_compact_geom) compact_geometry_ = at::empty({int64_t(max_views_) * new_cap, 4}, opts.dtype(at::kInt));
+        if (had_compact_color) compact_color_ = at::empty({int64_t(max_views_) * new_cap, 2}, opts.dtype(at::kInt));
+
+        cap_ = new_cap;
+        exp_stride_ = new_exp_stride;
+        moment_stride_ = next_moment_stride;
+        parameter_bank_ ^= 1;
+        ++model_revision_;
+        ensure_pair_capacity(std::max(pair_cap_, new_cap));
+        check_cu(cudaStreamSynchronize(st), "grow_sync_end");
+    }
+
     void load_init(const Tensor& means, const Tensor& scales, const Tensor& rotations,
                    const Tensor& opacities, const Tensor& sh_dc, const Tensor& sh_rest) {
         const int64_t count = means.size(0);
-        TORCH_CHECK(count > 0 && count <= cap_, "Initial Gaussian count outside session capacity");
+        TORCH_CHECK(count > 0 && count <= INT32_MAX / kMaxViews - 31, "Initial Gaussian count outside supported range");
+        if (count > cap_) ensure_gaussian_capacity(static_cast<int>(count));
         TORCH_CHECK(means.sizes() == at::IntArrayRef({count, 3})
                     && scales.sizes() == at::IntArrayRef({count, 3})
                     && rotations.sizes() == at::IntArrayRef({count, 4})
@@ -1148,7 +1365,8 @@ public:
                     int n_keep, int new_n, bool do_morton, bool reset_moments,
                     bool do_grad, bool do_evis, bool do_freq, bool do_ms, int child_step,
                     bool keep_unique_probe_sources = false) {
-        TORCH_CHECK(n_keep >= 0 && n_keep <= new_n && new_n <= cap_, "Invalid row counts for rebind_all");
+        TORCH_CHECK(n_keep >= 0 && n_keep <= new_n, "Invalid row counts for rebind_all");
+        if (new_n > cap_) ensure_gaussian_capacity(new_n);
         if (new_n == 0) {
             n_ = 0;
             probe_slots_used_ = 0;
@@ -1547,21 +1765,49 @@ public:
         const int n_keep = h_axis_counts_[0];
         const int n_child = h_axis_counts_[1];
         const int new_n = n_keep + n_child;
-        TORCH_CHECK(new_n <= cap_, "axis_densify new_n exceeds capacity");
         if (n_keep != n_ || n_child > 0) {
-            if (n_child > 0) {
-                check_cu(cudaMemcpyAsync(
-                    axis_raw_src_.data_ptr<int32_t>() + n_keep,
-                    axis_raw_src_.data_ptr<int32_t>() + cap_,
-                    size_t(n_child) * sizeof(int32_t), cudaMemcpyDeviceToDevice, st), "axis_cat_src");
+            if (new_n > cap_) {
+                const int old_cap = cap_;
+                Tensor old_raw_src = axis_raw_src_;
+                Tensor old_ov_means = axis_ov_means_;
+                Tensor old_ov_scales = axis_ov_scales_;
+                Tensor old_ov_ops = axis_ov_ops_;
+                ensure_gaussian_capacity(new_n);
+                st = c10::cuda::getCurrentCUDAStream();
+                if (n_keep > 0) {
+                    check_cu(cudaMemcpyAsync(
+                        axis_raw_src_.data_ptr<int32_t>(),
+                        old_raw_src.data_ptr<int32_t>(),
+                        size_t(n_keep) * sizeof(int32_t), cudaMemcpyDeviceToDevice, st), "axis_copy_keep");
+                }
+                if (n_child > 0) {
+                    check_cu(cudaMemcpyAsync(
+                        axis_raw_src_.data_ptr<int32_t>() + n_keep,
+                        old_raw_src.data_ptr<int32_t>() + old_cap,
+                        size_t(n_child) * sizeof(int32_t), cudaMemcpyDeviceToDevice, st), "axis_copy_child");
+                }
+                auto raw_src_v = axis_raw_src_.narrow(0, 0, new_n);
+                auto empty_f = at::empty({0}, means_.options());
+                auto ov_m = (n_child > 0) ? old_ov_means.narrow(0, 0, n_child) : empty_f;
+                auto ov_s = (n_child > 0) ? old_ov_scales.narrow(0, 0, n_child) : empty_f;
+                auto ov_o = (n_child > 0) ? old_ov_ops.narrow(0, 0, n_child) : empty_f;
+                rebind_all(raw_src_v, ov_m, ov_s, ov_o, n_keep, new_n, do_morton, false,
+                           false, do_evis, do_freq, do_ms, step, true);
+            } else {
+                if (n_child > 0) {
+                    check_cu(cudaMemcpyAsync(
+                        axis_raw_src_.data_ptr<int32_t>() + n_keep,
+                        axis_raw_src_.data_ptr<int32_t>() + cap_,
+                        size_t(n_child) * sizeof(int32_t), cudaMemcpyDeviceToDevice, st), "axis_cat_src");
+                }
+                auto raw_src_v = axis_raw_src_.narrow(0, 0, new_n);
+                auto empty_f = at::empty({0}, means_.options());
+                auto ov_m = (n_child > 0) ? axis_ov_means_.narrow(0, 0, n_child) : empty_f;
+                auto ov_s = (n_child > 0) ? axis_ov_scales_.narrow(0, 0, n_child) : empty_f;
+                auto ov_o = (n_child > 0) ? axis_ov_ops_.narrow(0, 0, n_child) : empty_f;
+                rebind_all(raw_src_v, ov_m, ov_s, ov_o, n_keep, new_n, do_morton, false,
+                           false, do_evis, do_freq, do_ms, step, true);
             }
-            auto raw_src_v = axis_raw_src_.narrow(0, 0, new_n);
-            auto empty_f = at::empty({0}, means_.options());
-            auto ov_m = (n_child > 0) ? axis_ov_means_.narrow(0, 0, n_child) : empty_f;
-            auto ov_s = (n_child > 0) ? axis_ov_scales_.narrow(0, 0, n_child) : empty_f;
-            auto ov_o = (n_child > 0) ? axis_ov_ops_.narrow(0, 0, n_child) : empty_f;
-            rebind_all(raw_src_v, ov_m, ov_s, ov_o, n_keep, new_n, do_morton, false,
-                       false, do_evis, do_freq, do_ms, step, true);
         }
         reset_stats(n_, false);
         return n_;
@@ -1688,6 +1934,8 @@ PYBIND11_MODULE(_lite_raster_fast_session, m) {
         .def("capacity_retries", &FastRgbSessionImpl::capacity_retries)
         .def("configure_pair_growth", &FastRgbSessionImpl::configure_pair_growth)
         .def("workload", &FastRgbSessionImpl::workload)
+        .def("capacity", &FastRgbSessionImpl::capacity)
+        .def("ensure_capacity", &FastRgbSessionImpl::ensure_gaussian_capacity)
         .def("load_init", &FastRgbSessionImpl::load_init)
         .def("add_level", &FastRgbSessionImpl::add_level)
         .def("run_step", &FastRgbSessionImpl::run_step, pybind11::call_guard<pybind11::gil_scoped_release>())
