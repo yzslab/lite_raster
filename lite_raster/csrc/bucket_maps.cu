@@ -6,6 +6,7 @@
 #include "bucket_api.cuh"
 #include "bucket_packed.cuh"
 #include "bucket_tasks.cuh"
+#include "bucket_occupancy.cuh"
 
 #ifndef BUCKET_SIZE
 #define BUCKET_SIZE 128
@@ -658,9 +659,14 @@ extern "C" int bucket_launch(const BucketArgs *data, cudaStream_t stream, bool b
             if (err!=cudaSuccess) return err;
         }
         const int tasks = a.count / BucketSize + w * h * a.cameras;
+        int limit;
+        const auto limit_status = a.absgrad
+            ? lite_raster::bucket_resident_limit<backward<true>, 32 * Warps>(limit)
+            : lite_raster::bucket_resident_limit<backward<false>, 32 * Warps>(limit);
+        if (limit_status != cudaSuccess) return limit_status;
         const auto status = cudaMemsetAsync(data->counter, 0, sizeof(int), stream);
         if (status != cudaSuccess) return status;
-        const int blocks = min(tasks, 512);
+        const int blocks = min(tasks, limit);
         if (a.absgrad) backward<true><<<blocks, dim3(32, Warps), 0, stream>>>(*data, tasks, w, h);
         else backward<false><<<blocks, dim3(32, Warps), 0, stream>>>(*data, tasks, w, h);
         if constexpr (D > 0) if (a.din[Background]) {

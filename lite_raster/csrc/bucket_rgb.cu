@@ -6,15 +6,13 @@
 #include "bucket_api.cuh"
 #include "bucket_packed.cuh"
 #include "bucket_tasks.cuh"
+#include "bucket_occupancy.cuh"
 
 #ifndef BUCKET_SIZE
 #define BUCKET_SIZE 64
 #endif
 #ifndef WARP_GROUP
 #define WARP_GROUP 1
-#endif
-#ifndef BUCKET_MAX_BLOCKS
-#define BUCKET_MAX_BLOCKS (WARP_GROUP > 1 ? 768 : 512)
 #endif
 #ifndef HALF_CACHE
 #define HALF_CACHE 0
@@ -787,9 +785,18 @@ extern "C" int bucket_launch(const BucketArgs *data,cudaStream_t stream,bool bac
         }
     } else {
         const int tasks=a.count/BucketSize+w*h*a.cameras;
+#if HALF_MODE == 0 && WARP_GROUP > 1
+        int limit;
+        const auto limit_status = a.absgrad
+            ? lite_raster::bucket_resident_limit<bucket_backward<true>, 32 * Warps>(limit)
+            : lite_raster::bucket_resident_limit<bucket_backward<false>, 32 * Warps>(limit);
+        if (limit_status != cudaSuccess) return limit_status;
+#else
+        constexpr int limit = Group > 1 ? 768 : 512;
+#endif
         const auto status=cudaMemsetAsync(data->counter,0,sizeof(int),stream);
         if (status!=cudaSuccess) return status;
-        const int blocks=min((tasks*Group-1)/Warps+1,BUCKET_MAX_BLOCKS);
+        const int blocks=min((tasks*Group-1)/Warps+1,limit);
         if (a.absgrad)
             bucket_backward<true><<<blocks,dim3(32,Warps),0,stream>>>(*data,tasks,w,h);
         else

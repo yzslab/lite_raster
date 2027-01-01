@@ -68,6 +68,29 @@ class JitCacheTest(unittest.TestCase):
             time.sleep(.02)
         self.fail("compiler did not start")
 
+    def test_bucket_kernels_hash_shared_occupancy_header(self):
+        header = _toolchain.HERE / "bucket_occupancy.cuh"
+        read_bytes = Path.read_bytes
+
+        def keys():
+            return tuple(_toolchain.compiled_path(source, 89, 3, flags, (128, False, False))
+                         for source, flags in (("bucket_rgb", 0), ("bucket_maps", 694)))
+
+        def change_header(path):
+            content = read_bytes(path)
+            return content + b"\n// Changed occupancy header.\n" if path == header else content
+
+        with patch.dict(_toolchain.os.environ, {"LITE_RASTER_CACHE_DIR": str(self.root)}), \
+             patch.object(_toolchain, "_compiler", return_value="/fake/cuda/bin/nvcc"), \
+             patch.object(_toolchain, "_version", return_value=b"compiler version"), \
+             patch.object(_toolchain, "_publish"):
+            original = keys()
+            with patch.object(Path, "read_bytes", change_header):
+                changed = keys()
+            self.assertEqual(original, keys())
+            for previous, current in zip(original, changed):
+                self.assertNotEqual(previous, current)
+
     def test_concurrent_cold_cache_and_independent_keys(self):
         first = self.worker("wait")
         self.wait_for_compiler()
