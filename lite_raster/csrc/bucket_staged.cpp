@@ -23,6 +23,8 @@
 using at::Tensor;
 using Optional = std::optional<Tensor>;
 
+#include "target_prefetch.h"
+
 extern "C" int sh32_colors(void**, void*, int, int, int, int, int, cudaStream_t);
 extern "C" int joint_loss(float**, int, int, int, float, float, bool, cudaStream_t);
 
@@ -103,6 +105,7 @@ struct BucketArena {
 };
 
 struct Replay {
+    TargetPrefetch prefetch;
     c10::cuda::CUDAStream stream;
     BucketLaunchFn launch = nullptr;
     int tile_w = 16, tile_h = 16;
@@ -159,7 +162,7 @@ std::vector<Tensor> run_loss_fwd(Replay& r, float weight, float lambda_l2) {
     Tensor v0 = at::empty({}, f), v1 = at::empty({}, f), v2 = at::empty({}, f);
     float* args[]{fptr(r.image), fptr(r.target), fptr(r.d0), fptr(r.d1), fptr(r.d2),
                   fptr(r.tiles_loss), fptr(v0), fptr(v1), fptr(v2), nullptr};
-    check(joint_loss(args, h, w, c, weight, lambda_l2, false, r.stream.stream()));
+    check((r.target.scalar_type() == at::kByte ? joint_loss_u8 : joint_loss)(args, h, w, c, weight, lambda_l2, false, r.stream.stream()));
     return {v0, v1, v2};
 }
 
@@ -170,7 +173,8 @@ forward_sh32(const std::shared_ptr<BucketArena>& arena, const std::string& lib_p
              const Tensor& offsets, const Tensor& pair_ids, const Tensor& bg,
              int width, int height, int tile_w, int tile_h, int bucket_size, int degree, int capacity,
              bool packed_half2, bool lpt, bool return_hit,
-             const Tensor& target, float weight, float lambda_l2) {
+             const Tensor& target, float weight, float lambda_l2,
+    const TargetPrefetch::Args& prefetch) {
     c10::cuda::CUDAGuard guard(xy.device());
     auto stream = c10::cuda::getCurrentCUDAStream(xy.get_device());
     arena->check_stream(stream);
@@ -218,7 +222,13 @@ forward_sh32(const std::shared_ptr<BucketArena>& arena, const std::string& lib_p
         BucketArgs bargs{};
         fill_bucket_args(bargs, *r);
         bargs.rows = 0;
+        TORCH_CHECK(target.device() == xy.device() && target.is_contiguous() &&
+                    (target.scalar_type() == at::kFloat || target.scalar_type() == at::kByte) &&
+                    target.sizes() == r->image.sizes(), "Invalid RGB target");
+        r->prefetch.args = prefetch;
+        check(r->prefetch.submit());
         check(r->launch(&bargs, stream.stream(), false));
+        check(r->prefetch.wait(stream.stream()));
         auto metrics = run_loss_fwd(*r, weight, lambda_l2);
         return {r->image, return_hit ? Optional(r->hit) : Optional{}, visible, gate, metrics, r};
     } catch (...) {
@@ -239,8 +249,9 @@ std::vector<Tensor> backward_sh32(const std::shared_ptr<Replay>& r, const Tensor
         Tensor grad_image = arena->reserve_exact(kLossGrad, {c, h, w}, f);
         float* largs[]{fptr(r->image), fptr(r->target), fptr(r->d0), fptr(r->d1), fptr(r->d2),
                        fptr(d_loss), nullptr, nullptr, fptr(grad_image), nullptr};
-        check(joint_loss(largs, h, w, c, r->weight, r->lambda_l2, true, stream.stream()));
+        check((r->target.scalar_type() == at::kByte ? joint_loss_u8 : joint_loss)(largs, h, w, c, r->weight, r->lambda_l2, true, stream.stream()));
 
+        check(r->prefetch.release());
         const int64_t rows = r->rows;
         Tensor storage = arena->reserve_grow(kFlatGrads, 9 * rows, f);
         storage.zero_();
@@ -276,10 +287,20 @@ std::vector<Tensor> backward_sh32(const std::shared_ptr<Replay>& r, const Tensor
 }  // namespace
 
 PYBIND11_MODULE(_lite_raster_bucket_staged, m) {
+    m.attr("supports_byte_targets") = true;
     pybind11::class_<BucketArena, std::shared_ptr<BucketArena>>(m, "BucketArena", pybind11::module_local())
         .def(pybind11::init<>());
     pybind11::class_<Replay, std::shared_ptr<Replay>>(m, "Replay", pybind11::module_local());
-    m.def("forward_sh32", &forward_sh32, pybind11::call_guard<pybind11::gil_scoped_release>());
+    m.def("forward_sh32", &forward_sh32,
+          pybind11::arg("arena"), pybind11::arg("lib_path"), pybind11::arg("xy"), pybind11::arg("conic"),
+          pybind11::arg("opacity"), pybind11::arg("radii"), pybind11::arg("dirs"), pybind11::arg("dc"),
+          pybind11::arg("sh32_values"), pybind11::arg("row_ids"), pybind11::arg("offsets"), pybind11::arg("pair_ids"),
+          pybind11::arg("bg"), pybind11::arg("width"), pybind11::arg("height"), pybind11::arg("tile_w"),
+          pybind11::arg("tile_h"), pybind11::arg("bucket_size"), pybind11::arg("degree"), pybind11::arg("capacity"),
+          pybind11::arg("packed_half2"), pybind11::arg("lpt"), pybind11::arg("return_hit"), pybind11::arg("target"),
+          pybind11::arg("weight"), pybind11::arg("lambda_l2"),
+          pybind11::arg("prefetch") = TargetPrefetch::Args{},
+          pybind11::call_guard<pybind11::gil_scoped_release>());
     m.def("backward_sh32", &backward_sh32, pybind11::call_guard<pybind11::gil_scoped_release>());
 }
 

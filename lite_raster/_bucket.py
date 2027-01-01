@@ -21,8 +21,10 @@ class BucketOptions(NamedTuple):
     packed_half2: bool = False
     vmm: bool = False
 
-    def validate(self, tile=DEFAULT_TILE):
-        if self.size not in (32, 64, 128):
+    def validate(self, tile=DEFAULT_TILE, *, full_maps=False):
+        large = (full_maps and not self.half_cache and not self.half2 and self.forward_strips == 1
+                 and self.size in (256, 512, 1024))
+        if not large and self.size not in (32, 64, 128):
             raise ValueError("bucket_size must be 32, 64 or 128")
         if self.alpha_cap not in (.99, .999):
             raise ValueError("bucket_alpha_cap must be .99 or .999")

@@ -28,9 +28,24 @@ constexpr int Threads = Tile * Tile;
 
 // Adjacent vertical tiles share input and derivative halos. The output
 // reduction for each 16-by-16 tile keeps its original thread layout.
-template <int N>
+__device__ float target_value(float value) { return value; }
+__device__ float target_value(unsigned char byte) {
+    // Match double(byte) / 255 rounded once to float, for all 256 values.
+    const float value = byte;
+    return __fmaf_rn(value, 0x1.010102p-8f, __fmul_rn(value, -0x1.fdfdfep-33f));
+}
+
+template<int N, typename Target>
+__device__ float tile_value(const float *const (&src)[N], int j, int index, const Target *target) {
+    if constexpr (N == 2) {
+        if (j == 1) return target_value(target[index]);
+    }
+    return src[j][index];
+}
+
+template <int N, typename Target = float>
 __device__ void load_tile(float (&tile)[HaloHeight][HaloWidth][N], const float *const (&src)[N],
-                          int h, int w, float scale = 1.f) {
+                          int h, int w, float scale = 1.f, const Target *target = nullptr) {
     if constexpr (TilesPerBlock == 1) {
         for (int y = threadIdx.y; y < HaloHeight; y += Tile) {
             const int gy = int(blockIdx.y) * Tile + y - Radius;
@@ -40,7 +55,7 @@ __device__ void load_tile(float (&tile)[HaloHeight][HaloWidth][N], const float *
                 const bool inside = gx >= 0 && gx < w && gy >= 0 && gy < h;
 #pragma unroll
                 for (int j = 0; j < N; ++j)
-                    tile[y][x][j] = inside ? src[j][index] * scale : 0.f;
+                    tile[y][x][j] = inside ? tile_value(src, j, index, target) * scale : 0.f;
             }
         }
     } else {
@@ -53,7 +68,7 @@ __device__ void load_tile(float (&tile)[HaloHeight][HaloWidth][N], const float *
             const int index = (blockIdx.z * h + gy) * w + gx;
 #pragma unroll
             for (int j = 0; j < N; ++j)
-                tile[y][x][j] = inside ? src[j][index] * scale : 0.f;
+                tile[y][x][j] = inside ? tile_value(src, j, index, target) * scale : 0.f;
         }
     }
     __syncthreads();
@@ -117,13 +132,14 @@ __device__ float4 ssim_derivative(const float (&v)[5]) {
                        -(C*D) / (A*B*B), (2.f*C) / (A*B), local);
 }
 
-__global__ void image_statistics(const float *image, const float *target, int h, int w,
+template<typename Target>
+__global__ void image_statistics(const float *image, const Target *target, int h, int w,
                                   float *d_mean, float *d_square, float *d_product, float2 *sums, float *errors,
                                   float lambda_l2) {
     __shared__ float tile[HaloHeight][HaloWidth][2];
     __shared__ float rows[HaloHeight][Tile][5];
-    const float *const images[] = {image, target};
-    load_tile(tile, images, h, w);
+    const float *const images[] = {image, nullptr};
+    load_tile(tile, images, h, w, 1.f, target);
     for (int y = threadIdx.y; y < HaloHeight; y += Tile) {
         float horizontal[5] = {};
 #pragma unroll
@@ -154,7 +170,7 @@ __global__ void image_statistics(const float *image, const float *target, int h,
             vertical(rows, local_y, v);
             const auto local = ssim_derivative(v);
             const int index = (blockIdx.z * h + y) * w + x;
-            stats = {pixel_error<rgb_loss>(image[index], target[index], lambda_l2), local.w};
+            stats = {pixel_error<rgb_loss>(image[index], target_value(target[index]), lambda_l2), local.w};
             if (errors) errors[index] = stats.x;
             d_mean[index] = local.x;
             d_square[index] = local.y;
@@ -183,8 +199,8 @@ __global__ void finish_mean(const float2 *sums, int count, int pixels, float wei
     }
 }
 
-template<bool Packed = false>
-__global__ void image_gradient(const float *image, const float *target, int h, int w,
+template<bool Packed, typename Target>
+__global__ void image_gradient(const float *image, const Target *target, int h, int w,
                                const float *d_mean, const float *d_square, const float *d_product,
                                const float *g_loss, const float *g_rgb, const float *g_ssim,
                                float weight, float lambda_l2, float *gradient, const float *g_errors,
@@ -221,7 +237,7 @@ __global__ void image_gradient(const float *image, const float *target, int h, i
             float deriv[3] = {};
             vertical(rows, local_y, deriv);
             const int i = (blockIdx.z * h + y) * w + x;
-            const float a = image[i], b = target[i];
+            const float a = image[i], b = target_value(target[i]);
             const float rgb_grad = pixel_error_grad<rgb_loss>(a, b, lambda_l2);
             const float weighted = (deriv[0] + 2.f*a*deriv[1] + b*deriv[2]) + wl * rgb_grad;
             if constexpr (TilesPerBlock == 2) {
@@ -333,15 +349,16 @@ __global__ void image_loss_px2(const float *image, const float *target, int h, i
 
 }
 
-extern "C" int joint_loss(float **p, int h, int w, int channels, float weight, float lambda_l2,
+template<typename Target>
+static int loss_impl(float **p, int h, int w, int channels, float weight, float lambda_l2,
                           bool backward, cudaStream_t stream) {
     const dim3 block(Tile, Tile), grid((w + Tile - 1) / Tile, (h + Height - 1) / Height, channels);
     if (backward) {
-        image_gradient<><<<grid, block, 0, stream>>>(p[0], p[1], h, w, p[2], p[3], p[4], p[5], p[6], p[7],
+        image_gradient<false><<<grid, block, 0, stream>>>(p[0], reinterpret_cast<Target*>(p[1]), h, w, p[2], p[3], p[4], p[5], p[6], p[7],
                                                     weight, lambda_l2, p[8], p[9]);
     } else {
         auto *tiles = reinterpret_cast<float2 *>(p[5]);
-        image_statistics<<<grid, block, 0, stream>>>(p[0], p[1], h, w, p[2], p[3], p[4], tiles, p[9], lambda_l2);
+        image_statistics<<<grid, block, 0, stream>>>(p[0], reinterpret_cast<Target*>(p[1]), h, w, p[2], p[3], p[4], tiles, p[9], lambda_l2);
         if (auto err = cudaGetLastError()) return err;
         const int count = grid.x * ((h + Tile - 1) / Tile) * channels;
         finish_mean<<<1, Threads, 0, stream>>>(tiles, count, h*w*channels, weight, p[6], p[7], p[8]);
@@ -350,14 +367,35 @@ extern "C" int joint_loss(float **p, int h, int w, int channels, float weight, f
 }
 
 
-extern "C" int joint_loss_px2_adjoint(float **p, int h, int w, int channels, float weight, float lambda_l2,
+template<typename Target>
+static int adjoint_impl(float **p, int h, int w, int channels, float weight, float lambda_l2,
                                       float grad_scale, cudaStream_t stream) {
     const dim3 block(Tile,Tile), grid((w + Tile - 1) / Tile, (h + Height - 1) / Height, channels);
-    image_gradient<true><<<grid,block,0,stream>>>(p[0],p[1],h,w,p[2],p[3],p[4],p[5],nullptr,nullptr,
+    image_gradient<true><<<grid,block,0,stream>>>(p[0],reinterpret_cast<Target*>(p[1]),h,w,p[2],p[3],p[4],p[5],nullptr,nullptr,
                                                   weight,lambda_l2,p[6],nullptr,grad_scale,p[7]);
     return cudaGetLastError();
 }
 
+
+extern "C" int joint_loss(float **p, int h, int w, int c, float weight, float lambda,
+                                           bool backward, cudaStream_t stream) {
+    return loss_impl<float>(p, h, w, c, weight, lambda, backward, stream);
+}
+
+extern "C" int joint_loss_px2_adjoint(float **p, int h, int w, int c, float weight, float lambda,
+                                           float scale, cudaStream_t stream) {
+    return adjoint_impl<float>(p, h, w, c, weight, lambda, scale, stream);
+}
+
+extern "C" int joint_loss_u8(float **p, int h, int w, int c, float weight, float lambda,
+                                           bool backward, cudaStream_t stream) {
+    return loss_impl<unsigned char>(p, h, w, c, weight, lambda, backward, stream);
+}
+
+extern "C" int joint_loss_px2_adjoint_u8(float **p, int h, int w, int c, float weight, float lambda,
+                                           float scale, cudaStream_t stream) {
+    return adjoint_impl<unsigned char>(p, h, w, c, weight, lambda, scale, stream);
+}
 
 #ifdef LITE_RASTER_SSIM3
 extern "C" int joint_loss_px2(float **p, int h, int w, int channels, float weight, float lambda_l2,

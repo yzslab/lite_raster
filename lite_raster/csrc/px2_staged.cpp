@@ -3,6 +3,8 @@
 
 #include <atomic>
 
+#include "target_prefetch.h"
+
 extern "C" int sh32_colors(void**, void*, int, int, int, int, int, cudaStream_t);
 extern "C" int joint_loss(float**, int, int, int, float, float, bool, cudaStream_t);
 extern "C" int joint_loss_px2_adjoint(float**, int, int, int, float, float, float, cudaStream_t);
@@ -11,6 +13,7 @@ namespace {
 using Optional = std::optional<Tensor>;
 
 struct Replay {
+    TargetPrefetch prefetch;
     c10::cuda::CUDAStream stream;
     Tensor xy, conic, opacity, pair_ids;
     Optional colors, background;
@@ -32,8 +35,8 @@ float *ptr(const Tensor& t) {
 std::vector<Tensor> make_loss(Replay& cache, const Tensor& pixels, const Tensor& target,
                               float weight, float lambda_l2) {
     TORCH_CHECK(target.device() == pixels.device() && target.sizes() == pixels.sizes() &&
-                target.scalar_type() == at::kFloat && target.is_contiguous(),
-                "Direct loss expects a matching contiguous FP32 image");
+                (target.scalar_type() == at::kFloat || target.scalar_type() == at::kByte) && target.is_contiguous(),
+                "Direct loss expects a matching contiguous float or byte image");
     const int h = pixels.size(2), w = pixels.size(3), c = 3 * pixels.size(0);
     TORCH_CHECK(c <= 65535 && (h - 1) / 16 + 1 <= 65535 && pixels.numel() < INT_MAX,
                 "Direct loss image exceeds the existing CUDA limits");
@@ -48,10 +51,11 @@ std::vector<Tensor> make_loss(Replay& cache, const Tensor& pixels, const Tensor&
                                      {c, (h + 15) / 16, (w + 15) / 16, 2}, pixels.options());
     std::vector<Tensor> metrics{at::empty({}, pixels.options()), at::empty({}, pixels.options()),
                                 at::empty({}, pixels.options())};
-    float *args[]{ptr(cache.loss_inputs[0]), ptr(cache.loss_inputs[1]),
+    float *args[]{ptr(cache.loss_inputs[0]), static_cast<float*>(cache.loss_inputs[1].data_ptr()),
                   ptr(cache.loss_inputs[2]), ptr(cache.loss_inputs[3]), ptr(cache.loss_inputs[4]),
                   ptr(tiles), ptr(metrics[0]), ptr(metrics[1]), ptr(metrics[2]), nullptr};
-    check(joint_loss(args, h, w, c, weight, lambda_l2, false, cache.stream.stream()));
+    auto loss = target.scalar_type() == at::kByte ? joint_loss_u8 : joint_loss;
+    check(loss(args, h, w, c, weight, lambda_l2, false, cache.stream.stream()));
     return metrics;
 }
 
@@ -61,7 +65,8 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, std::vector<Tensor>, std::shared_ptr<
     const Tensor& offsets, const Tensor& pair_ids, const Optional& background,
     int width, int height, int tile_height, int degree, int capacity, bool packed_splats,
     bool return_hit, const Optional& target, float weight, float lambda_l2,
-    const std::shared_ptr<FixedArena>& arena) {
+    const std::shared_ptr<FixedArena>& arena,
+    const TargetPrefetch::Args& prefetch) {
     c10::cuda::CUDAGuard guard(xy.device());
     const auto stream = c10::cuda::getCurrentCUDAStream(xy.get_device());
     const int64_t cameras = xy.size(0), n = xy.size(1);
@@ -102,6 +107,8 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, std::vector<Tensor>, std::shared_ptr<
         cache->lease = arena->acquire(stream);
         if (cache->lease) cache->arena = arena;
     }
+    cache->prefetch.args = prefetch;
+    check(cache->prefetch.submit());
     auto [image, alpha, hit, saved] = render(xy, conic, opacity, colors, background, offsets, pair_ids,
                                              width, height, tile_height, return_hit, true, splats,
                                              cache->arena.get(), /*order_tiles=*/true);
@@ -112,6 +119,7 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, std::vector<Tensor>, std::shared_ptr<
     cache->colors = colors;
     cache->background = background;
     cache->saved = std::move(saved);
+    check(cache->prefetch.wait(stream.stream()));
     auto metrics = target ? make_loss(*cache, image, *target, weight, lambda_l2) : std::vector<Tensor>{};
     bool reused_arena = static_cast<bool>(cache->arena);
     return {image, hit, visible, gate, std::move(metrics), std::move(cache), reused_arena};
@@ -140,6 +148,8 @@ std::vector<Tensor> backward_cached(const std::shared_ptr<Replay>& cache, const 
     } else {
         const int cameras = image.size(0), c = 3 * cameras, h = image.size(2), w = image.size(3);
         const auto& p = cache->loss_inputs;
+        const bool bytes = p[1].scalar_type() == at::kByte;
+        auto* target = static_cast<float*>(p[1].data_ptr());
         if (pack_loss) {
             packed = reserve_fixed(cache->arena.get(), PackedGradient,
                                    {cameras, 3, px2_rows(h), w, 2}, image.options().dtype(at::kHalf));
@@ -148,17 +158,18 @@ std::vector<Tensor> backward_cached(const std::shared_ptr<Replay>& cache, const 
             float scale = 1.0f;
             const auto count = int64_t(h) * w;
             for (int64_t value = count; value > 1; value >>= 1) scale *= 2.0f;
-            float *args[]{ptr(p[0]), ptr(p[1]), ptr(p[2]), ptr(p[3]), ptr(p[4]), ptr(*grad_loss),
+            float *args[]{ptr(p[0]), target, ptr(p[2]), ptr(p[3]), ptr(p[4]), ptr(*grad_loss),
                           reinterpret_cast<float*>(packed->data_ptr()), ptr(*inverse)};
-            check(joint_loss_px2_adjoint(args, h, w, c, cache->weight, cache->lambda_l2,
+            check((bytes ? joint_loss_px2_adjoint_u8 : joint_loss_px2_adjoint)(args, h, w, c, cache->weight, cache->lambda_l2,
                                         scale, stream.stream()));
         } else {
             rgb = reserve_fixed(cache->arena.get(), LossGradient, image.sizes(), image.options());
-            float *args[]{ptr(p[0]), ptr(p[1]), ptr(p[2]), ptr(p[3]), ptr(p[4]),
+            float *args[]{ptr(p[0]), target, ptr(p[2]), ptr(p[3]), ptr(p[4]),
                           ptr(*grad_loss), nullptr, nullptr, ptr(*rgb), nullptr};
-            check(joint_loss(args, h, w, c, cache->weight, cache->lambda_l2, true, stream.stream()));
+            check((bytes ? joint_loss_u8 : joint_loss)(args, h, w, c, cache->weight, cache->lambda_l2, true, stream.stream()));
         }
     }
+    if (grad_loss) check(cache->prefetch.release());
     auto gradients = adjoint(cache->xy, cache->conic, cache->opacity, cache->colors, cache->background,
                               cache->pair_ids, cache->saved, rgb, {}, absgrad, false, false, -1.0, packed, inverse, scratch, cache->arena.get());
     cache->saved.clear();
@@ -169,8 +180,17 @@ std::vector<Tensor> backward_cached(const std::shared_ptr<Replay>& cache, const 
 }  // namespace
 
 PYBIND11_MODULE(_lite_raster_px2_staged, m) {
+    m.attr("supports_byte_targets") = true;
     pybind11::class_<FixedArena, std::shared_ptr<FixedArena>>(m, "FixedArena", pybind11::module_local()).def(pybind11::init<>());
     pybind11::class_<Replay, std::shared_ptr<Replay>>(m, "Replay", pybind11::module_local());
-    m.def("render_cached", &render_cached, pybind11::call_guard<pybind11::gil_scoped_release>());
+    m.def("render_cached", &render_cached,
+          pybind11::arg("xy"), pybind11::arg("conic"), pybind11::arg("opacity"), pybind11::arg("radii"),
+          pybind11::arg("directions"), pybind11::arg("dc"), pybind11::arg("sh32_values"), pybind11::arg("rows"),
+          pybind11::arg("offsets"), pybind11::arg("pair_ids"), pybind11::arg("background"), pybind11::arg("width"),
+          pybind11::arg("height"), pybind11::arg("tile_height"), pybind11::arg("degree"), pybind11::arg("capacity"),
+          pybind11::arg("packed_splats"), pybind11::arg("return_hit"), pybind11::arg("target"), pybind11::arg("weight"),
+          pybind11::arg("lambda_l2"), pybind11::arg("arena"),
+          pybind11::arg("prefetch") = TargetPrefetch::Args{},
+          pybind11::call_guard<pybind11::gil_scoped_release>());
     m.def("backward_cached", &backward_cached, pybind11::call_guard<pybind11::gil_scoped_release>());
 }

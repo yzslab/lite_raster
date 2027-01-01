@@ -130,6 +130,9 @@ def library(source, cc, channels=0, flags=0, variant=(), *, tile=DEFAULT_TILE, f
         lib.joint_loss_px2_adjoint.argtypes = [ct.POINTER(P), ct.c_int, ct.c_int, ct.c_int,
                                                ct.c_float, ct.c_float, ct.c_float, P]
         lib.joint_loss.argtypes = [ct.POINTER(P), ct.c_int, ct.c_int, ct.c_int, ct.c_float, ct.c_float, ct.c_bool, P]
+        if "ssim3" not in variant:
+            lib.joint_loss_u8.argtypes = lib.joint_loss.argtypes
+            lib.joint_loss_px2_adjoint_u8.argtypes = lib.joint_loss_px2_adjoint.argtypes
     elif source == "rgb_removal":
         lib.rgb_removal.argtypes = [P] * 9 + [ct.c_int] * 6 + [P]
     elif source == "tile_loss":

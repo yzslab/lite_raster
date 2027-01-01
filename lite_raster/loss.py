@@ -21,7 +21,12 @@ def _launch(image, target, derivatives, args, weight, rgb_spec, backward, window
     with torch.cuda.device(image.device):
         variant = ("ssim3",) if window_size == 3 else ()
         lib = library("joint_loss", gpu_cc(image.device), flags=mode, variant=variant)
-        check_launch(lib.joint_loss(pointers, h, w, c, weight, lambda_l2, backward, torch.cuda.current_stream().cuda_stream))
+        if target.dtype == torch.uint8 and (window_size != 11 or not target.is_contiguous()
+                                           or target.shape != image.shape or target.device != image.device
+                                           or target.numel() >= 2**31 or c > 65535 or h > 16 * 65535):
+            raise ValueError("Invalid packed RGB target")
+        launch = lib.joint_loss_u8 if target.dtype == torch.uint8 else lib.joint_loss
+        check_launch(launch(pointers, h, w, c, weight, lambda_l2, backward, torch.cuda.current_stream().cuda_stream))
 
 
 class _JointLoss(torch.autograd.Function):
@@ -53,7 +58,8 @@ class _JointLoss(torch.autograd.Function):
         device = image.device
         with torch.cuda.device(device):
             lib = library("joint_loss", gpu_cc(device), flags=mode, variant=variant)
-            check_launch(lib.joint_loss_px2_adjoint(inputs, h, w, c, ctx.weight, lambda_l2, scale,
+            launch = lib.joint_loss_px2_adjoint_u8 if target.dtype == torch.uint8 else lib.joint_loss_px2_adjoint
+            check_launch(launch(inputs, h, w, c, ctx.weight, lambda_l2, scale,
                                                     torch.cuda.current_stream(device).cuda_stream))
         return packed, inverse_scale
 
@@ -88,11 +94,12 @@ def joint_loss_px2(image, target, weight, rgb_spec, upstream):
     return metrics, (packed, inverse)
 
 
-def _planes(image, target):
+def _planes(image, target, *, allow_bytes=False):
     if (image.ndim not in (3, 4) or not image.numel() or image.shape != target.shape or not image.is_cuda
-            or image.device != target.device or image.dtype != torch.float32 or target.dtype != image.dtype
+            or image.device != target.device or image.dtype != torch.float32
+            or (target.dtype != image.dtype and not (allow_bytes and target.dtype == torch.uint8))
             or target.requires_grad):
-        raise ValueError("Expected matching nonempty FP32 CUDA CHW or BCHW images and a fixed target")
+        raise ValueError("Expected FP32 CUDA CHW or BCHW prediction and matching fixed target")
     h, w = image.shape[-2:]
     c = image.numel() // (h * w)
     if image.numel() >= 2**31 or c > 65535 or (h + 15) // 16 > 65535:
@@ -106,11 +113,12 @@ def fused_l1_ssim(image, target, weight=0.2, *, return_pixel_errors=False, rgb_d
 
     For residual d, RGB error is |d| ("l1"), d² ("l2"), or |d| + lambda_l2 * d² ("l1+l2").
     All outputs support gradients with respect to the image. The target is fixed.
+    With window_size=11 a uint8 target is normalized by 255 inside the CUDA kernel.
     """
     if window_size not in (3, 11):
         raise ValueError("SSIM window size must be 3 or 11")
     shape = image.shape
-    image, target = _planes(image, target)
+    image, target = _planes(image, target, allow_bytes=window_size == 11)
     outputs = _JointLoss.apply(image.contiguous(), target.contiguous(), weight, return_pixel_errors,
                                _rgb_spec(rgb_diff_loss, lambda_l2), window_size)
     return (*outputs[:3], outputs[3].reshape(shape)) if return_pixel_errors else outputs[:3]

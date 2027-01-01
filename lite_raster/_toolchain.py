@@ -29,6 +29,11 @@ _INCLUDES = {
                    "projection_api.h", "bucket_packed.cuh", "px2_common.cuh"),
     "planar_adam_ops": ("planar_adam.cuh", "rounding.cuh"),
     "handhold_geometry_loss": (),
+    "training_detail": (),
+    "training_edge": (),
+    "training_geometry": (),
+    "training_scale": (),
+    "training_stats": (),
     "plane_ncc": (),
     "visibility_weights": (),
     "stable_sampling": (),
@@ -157,6 +162,10 @@ def compiled_path(source, cc, channels=0, flags=0, variant=(), *, tile=DEFAULT_T
     elif source in BUCKET_LIBRARIES:
         if not 0 <= channels <= 513 or not 0 <= flags < (1 << 15):
             raise ValueError(f"Unsupported bucket specialization: channels={channels}, flags={flags}")
+    elif source == "training_geometry":
+        if flags not in range(1, 8):
+            raise ValueError("Expected a non-empty depth/derived-normal/normal bit mask")
+        channels = 0
     elif source == "cluster_bounds_cached":
         if flags not in (32,64,128):
             raise ValueError("Unsupported cached cluster width")
@@ -220,7 +229,7 @@ def compiled_path(source, cc, channels=0, flags=0, variant=(), *, tile=DEFAULT_T
     digest.update(_version(str(host)))
     if source in ("fused_projection", "intersections", "joint_loss", "plane_ncc"):
         options.append("--use_fast_math")
-    if source in ("depth_normal", "handhold_geometry_loss"):
+    if source in ("depth_normal", "handhold_geometry_loss", "training_geometry"):
         options.append("--fmad=false")
     if source in ("fused_projection", "mcmc_perturb"):
         glm = _glm_include()

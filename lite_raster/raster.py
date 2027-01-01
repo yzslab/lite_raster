@@ -395,7 +395,9 @@ def _rasterize(xy, conics, opacity, colors, z, planes, normals, background, K, o
     if px2_requested:
         backward_impl = "bucket"
     if backward_impl == "bucket":
-        bucket_options.validate(tile)
+        full_maps = (not px2_requested and colors is not None and colors.shape[-1] == 3 and
+                     flags == (Mode.ALPHA | Mode.HIT | Mode.HARD | Mode.EXPECTED | Mode.NORMAL | Mode.RADE))
+        bucket_options.validate(tile, full_maps=full_maps)
     elif backward_impl not in _BACKWARD_SOURCES:
         raise ValueError("backward_impl must be 'pixel', 'warp', 'chunk' or 'bucket'")
     if (xy.ndim != (3 if batched else 2) or xy.shape[-1] != 2 or not xy.is_cuda

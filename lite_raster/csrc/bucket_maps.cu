@@ -46,7 +46,8 @@ constexpr int Regions = Area > RegionArea ? Area / RegionArea : 1;
 constexpr int PixelsPerLane = Area / (32 * Regions);
 constexpr bool MaxT = FLAGS & MaxTransmittance, Weight = FLAGS & BlendWeight;
 constexpr bool Moments = FLAGS & (1 << 13), Candidate = FLAGS & (1 << 14);
-static_assert(BucketSize == 32 || BucketSize == 64 || BucketSize == 128);
+static_assert(BucketSize == 32 || BucketSize == 64 || BucketSize == 128
+                  || BucketSize == 256 || BucketSize == 512 || BucketSize == 1024);
 
 #include "raster_replay.cuh"
 #include "chunk_maps.cuh"
