@@ -6,6 +6,8 @@ from typing import NamedTuple
 
 import torch
 
+from ._capture_backend import fixed_pairs
+
 from ._tile import DEFAULT_TILE, validate_bucket_forward_strips
 from .backend import BucketArgs, check_launch, gpu_cc, library, pointer
 
@@ -20,6 +22,7 @@ class BucketOptions(NamedTuple):
     forward_strips: int = 1
     packed_half2: bool = False
     vmm: bool = False
+    fixed_workspace: object = None
 
     def validate(self, tile=DEFAULT_TILE, *, full_maps=False):
         large = (full_maps and not self.half_cache and not self.half2 and self.forward_strips == 1
@@ -197,6 +200,8 @@ def launch(args, xy, channels, flags, cache, options, backward, tile=DEFAULT_TIL
         variant += ("half2_conic",)
     if backward and can_skip_alpha_adjoint(channels, flags) and not args.upstream[1]:
         variant += ("skip_alpha_adjoint",)
-    lib = library(source, gpu_cc(xy.device), channels, flags, variant, tile=tile,
+    workspace = options.fixed_workspace
+    build = workspace.bucket_library if workspace is not None else library
+    lib = build(source, gpu_cc(xy.device), channels, flags, variant, tile=tile,
                   forward_strips=options.forward_strips)
     check_launch(lib.bucket_launch(ct.byref(data), torch.cuda.current_stream().cuda_stream, backward))

@@ -259,7 +259,11 @@ void rebind_compact_warp_kernel(
                 if (lane == ch) gexp_lane = planar_adam::pack_exp_pair(nem, nev);
                 if (valid) {
                     const int8_t mq = planar_adam::quantize_i8_sr(m, planar_adam::pow2_fast(7 - int(nem)), 0.f);
-                    const uint8_t vq = planar_adam::quantize_u8_sr(vr, planar_adam::pow2_fast(8 - int(nev)), 0.f);
+                    uint8_t vq = planar_adam::quantize_u8_sr(vr, planar_adam::pow2_fast(8 - int(nev)), 0.f);
+#ifdef LITE_RASTER_KEEP_POSITIVE_VARIANCE
+                    // Do not erase a positive second moment when regrouping SH blocks.
+                    if (vr > 0.f && vq == 0u) vq = 1u;
+#endif
                     dst_geom_mv[geometry_moment_offset(ch, i, target_stride)] = static_cast<uint16_t>(static_cast<uint8_t>(mq))
                                                        | (static_cast<uint16_t>(vq) << 8);
                 }
@@ -290,7 +294,11 @@ void rebind_compact_warp_kernel(
                     const uint32_t b0 = static_cast<uint8_t>(planar_adam::quantize_i8_sr(mr, inv_m, 0.f));
                     const uint32_t b1 = static_cast<uint8_t>(planar_adam::quantize_i8_sr(mg, inv_m, 0.f));
                     const uint32_t b2 = static_cast<uint8_t>(planar_adam::quantize_i8_sr(mb, inv_m, 0.f));
-                    const uint32_t b3 = planar_adam::quantize_u8_sr(vr, inv_v, 0.f);
+                    uint32_t b3 = planar_adam::quantize_u8_sr(vr, inv_v, 0.f);
+#ifdef LITE_RASTER_KEEP_POSITIVE_VARIANCE
+                    // Do not erase a positive second moment when regrouping SH blocks.
+                    if (vr > 0.f && b3 == 0u) b3 = 1u;
+#endif
                     dst_sh_mv[dst_blk].coefficients[p][lane] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
                 } else {
                     dst_sh_mv[dst_blk].coefficients[p][lane] = 0u;

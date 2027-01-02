@@ -30,7 +30,11 @@ __global__ void write_bucket_strip_tasks(BucketArgs data, int tw, int th) {
         maximum = max(maximum, __shfl_xor_sync(0xffffffffu, maximum, shift));
 #endif
     const auto *offsets = static_cast<const int *>(a.in[Offsets]);
+#ifdef LITE_RASTER_FIXED_PAIRS
+    const int begin = offsets[tile], end = offsets[tile + 1];
+#else
     const int begin = offsets[tile], end = tile + 1 == tiles ? a.count : offsets[tile + 1];
+#endif
     const int first = tile + begin / BucketSize, stop = tile + 1 + end / BucketSize;
     for (int i = first + lane; i < stop; i += 32)
         data.tasks[i] = int64_t(begin) + int64_t(i - first) * BucketSize <= maximum ? tile : -1;

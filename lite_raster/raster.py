@@ -160,6 +160,10 @@ class _Raster(torch.autograd.Function):
     def forward(ctx, xy, conic, opacity, colors, z, plane, normals, bg, K, offsets, ids, spec, *reduction):
         w, h, f, impl, *extra = spec
         bucket_options = extra[0] if extra else _bucket.BucketOptions()
+        # CUDA autograd may dispatch backward on a different thread.
+        workspace = _bucket.fixed_pairs.get()
+        if workspace is not None:
+            bucket_options = bucket_options._replace(fixed_workspace=workspace)
         flat_gradients = extra[1] if len(extra)>1 else False
         tile = extra[2] if len(extra) > 2 else DEFAULT_TILE
         if (impl == "bucket" and bucket_options.packed is None

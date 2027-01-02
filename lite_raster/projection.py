@@ -4,6 +4,8 @@ import math
 
 import torch
 
+from ._capture_backend import fixed_pairs
+
 from ._batch import check_batch
 from ._chained import project_encode
 from .backend import P, ProjectionArgs, ProjectionWindow, check_launch, gpu_cc, library, pointer
@@ -114,7 +116,9 @@ class _Projection(torch.autograd.Function):
             intersections = ()
         else:
             kind, tile, opacity, isect_sort, omit_keys = isect
-            intersections = project_encode(inputs, outputs, spec, kind, tile, opacity, sort=sort, isect_sort=isect_sort,
+            workspace = fixed_pairs.get()
+            encode = workspace.project_encode if workspace is not None else project_encode
+            intersections = encode(inputs, outputs, spec, kind, tile, opacity, sort=sort, isect_sort=isect_sort,
                                            opacity_aware_radius=opacity_aware_radius, compact_box_mult=compact_box_mult,
                                            reproducible=reproducible, omit_keys=omit_keys)
         ctx.save_for_backward(*inputs, radii, conic, comp)

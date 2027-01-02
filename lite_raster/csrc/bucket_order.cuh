@@ -1,7 +1,11 @@
 #pragma once
 
 __device__ __forceinline__ int tile_bucket(const int* offsets,int tile,int count,int tiles) {
+#ifdef LITE_RASTER_FIXED_PAIRS
+    const int length=offsets[tile+1]-offsets[tile];
+#else
     const int length=(tile+1==tiles?count:offsets[tile+1])-offsets[tile];
+#endif
     if (length<=2) return length?30:31;
     const int msb=31-__clz(length),half=(length>>(msb-1))&1;
     return 30-min(30,2*msb+half-2);

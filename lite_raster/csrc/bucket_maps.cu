@@ -33,7 +33,11 @@ constexpr int Features = D + Inv + Exp + 3 * NrmOut;
 // unnormalized depth follows from the rendered depth and final transmittance.
 constexpr bool Prefix = D == 3 && Exp && !Inv && !Med && !NrmOut && !HardBlend;
 // No backward task consumes the weighted prefix of the first bucket.
+#ifdef LITE_RASTER_FIXED_PAIRS
+constexpr bool SkipFirstDelta = (D == 3 || D == 0) && Exp;
+#else
 constexpr bool SkipFirstDelta = D == 3 && Exp;
+#endif
 // High-dimensional feature images would otherwise need a full feature vector
 // for every pixel at every bucket boundary. Build their scalar adjoint suffix
 // in backward, and retain only the boundary T and one scalar per pixel.
@@ -107,7 +111,11 @@ template<int Strips> __global__ void forward(BucketArgs data) {
     const bool inside = x < a.width && y < a.height;
     const auto *offsets = static_cast<const int *>(a.in[Offsets]);
     const auto *ids = static_cast<const int *>(a.in[Ids]);
+#ifdef LITE_RASTER_FIXED_PAIRS
+    const int begin = offsets[tile], end = offsets[tile + 1];
+#else
     const int begin = offsets[tile], end = tile + 1 == ntiles ? a.count : offsets[tile + 1];
+#endif
     const int slot_base = begin / BucketSize;
     float sum[Features ? Features : 1] = {}, delta[Wide || !Features ? 1 : Features] = {};
     float t = 1.f, median = 0.f, ray_z = 0.f;
@@ -345,7 +353,11 @@ template<bool Enabled=Wide> __global__ void wide_suffix(BucketArgs data) {
         const bool inside=x<a.width && y<a.height;
         const int pixel=y*a.width+x,area=a.width*a.height;
         const auto *offsets=static_cast<const int*>(a.in[Offsets]), *ids=static_cast<const int*>(a.in[Ids]);
+#ifdef LITE_RASTER_FIXED_PAIRS
+        const int begin=offsets[tile],end=offsets[tile+1];
+#else
         const int begin=offsets[tile],end=tile+1==tiles?a.count:offsets[tile+1];
+#endif
         const int last=inside?static_cast<const int*>(a.cache[Last])[pixel]:-1;
         if (last>=begin) Replay::initialize(a,pixels,local,x,y);
         float t=1.f,delta=0.f;
@@ -414,7 +426,11 @@ template<int N,int Delta> __device__ __forceinline__ float reduce_fields(const f
 template<bool Abs, typename Replay>
 __device__ __forceinline__ void flush_maps(Args &a, Replay &r, const typename Replay::Pixels &p,
                                           const SplatData &s, int lane) {
+#ifdef LITE_RASTER_FIXED_PAIRS
+    constexpr bool Fused = D == 3 || D == 0;
+#else
     constexpr bool Fused = D == 3 || (D == 0 && HardBlend);
+#endif
     if constexpr (Fused) {
         // Keep the fixed three depth slots of the RGB-without-normals layout.
         constexpr bool FixedDepthSlots = D == 3 && !NrmOut;
@@ -495,6 +511,9 @@ __global__
     LR_TILE_W == 16 && LR_TILE_H == 16 && BUCKET_SIZE == 128
 __launch_bounds__(128, 4)
 #endif
+#if defined(LITE_RASTER_FIXED_PAIRS) && CHANNELS == 0 && BUCKET_SIZE == 128
+__launch_bounds__(128, 5)
+#endif
 void backward(BucketArgs data, int tasks, int tw, int th) {
     using Replay = MapReplay<D, AdjointFlags, Abs, Moments, MaxT, Weight,
                              Wide ? Warps * PixelsPerLane * 32 : PixelsPerLane, true, true>;
@@ -508,13 +527,21 @@ void backward(BucketArgs data, int tasks, int tw, int th) {
     for (;;) {
         int work = lane == 0 ? atomicAdd(data.counter, 1) : 0;
         work = __shfl_sync(All, work, 0);
+#ifdef LITE_RASTER_FIXED_PAIRS
+        if (work >= (offsets[nt * data.raster.cameras] / BucketSize + nt * data.raster.cameras) * Regions) return;
+#else
         if (work >= tasks * Regions) return;
+#endif
         const int task = work / Regions, region = work % Regions, tile = data.tasks[task];
         if (tile < 0) continue;
         Args a = data.raster;
         bucket_camera_images<D>(a, tile / nt);
         const int x0 = (tile % tw) * TileWidth, y0 = ((tile / tw) % th) * TileHeight;
+#ifdef LITE_RASTER_FIXED_PAIRS
+        const int tile_begin = offsets[tile], tile_end = offsets[tile + 1];
+#else
         const int tile_begin = offsets[tile], tile_end = tile + 1 == nt * a.cameras ? a.count : offsets[tile + 1];
+#endif
         const int group = task - tile - tile_begin / BucketSize;
         const int begin = tile_begin + group * BucketSize, end = min(begin + BucketSize, tile_end);
         constexpr bool NeedSoft = !HardBlend || D > 0 || SoftDepth || NrmOut || (F & ReturnAlpha) || Moments || MaxT || Weight;

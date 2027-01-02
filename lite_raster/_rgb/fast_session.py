@@ -10,12 +10,12 @@ from ._toolchain import HERE, compiled_path, rgb_compiler
 
 
 @functools.lru_cache(None)
-def _extension(cc, nvcc=None, image_pipeline=False):
+def _extension(cc, nvcc=None, image_pipeline=False, keep_positive_variance=False):
     nvcc = nvcc or rgb_compiler()
     intersections = compiled_path("intersections", cc, nvcc=nvcc)
     fwd = compiled_path("rgb_px2_forward", cc, nvcc=nvcc)
     bwd = compiled_path("rgb_px2_backward", cc, nvcc=nvcc)
-    fast = compiled_path("fast_rgb_kernels", cc, nvcc=nvcc)
+    fast = compiled_path("fast_rgb_kernels", cc, nvcc=nvcc, keep_positive_variance=keep_positive_variance)
     libraries = (intersections, fwd, bwd, fast, library(nvcc))
     headers = (
         "fast_session_api.h", "sh_blocks.h", "../../csrc/px2_common.cuh", "training_workspace.h",
@@ -45,7 +45,7 @@ def _extension(cc, nvcc=None, image_pipeline=False):
 
 
 def create_session(capacity: int, max_W: int, max_H: int, init_pair_cap: int = 2097152,
-                   device=None, *, image_pipeline: bool = False, max_views: int = 4):
+                   device=None, *, image_pipeline: bool = False, max_views: int = 4, keep_positive_variance: bool = False):
     """Create a native RGB session on the current, visible CUDA device 0.
 
     The caller owns the training schedule and validates the workload before
@@ -59,5 +59,5 @@ def create_session(capacity: int, max_W: int, max_H: int, init_pair_cap: int = 2
         device = torch.device("cuda" if device is None else device)
     if device.type != "cuda" or device.index not in (None, 0) or torch.cuda.current_device() != 0:
         raise ValueError("FastRgbSession requires current CUDA device 0. Select the GPU with CUDA_VISIBLE_DEVICES.")
-    ext = _extension(gpu_cc(0), rgb_compiler(), image_pipeline)
+    ext = _extension(gpu_cc(0), rgb_compiler(), image_pipeline, keep_positive_variance)
     return ext.FastRgbSession(int(capacity), int(max_W), int(max_H), int(init_pair_cap), int(max_views))

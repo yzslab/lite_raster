@@ -154,7 +154,7 @@ def rgb_compiler():
     )
 
 
-def compiled_path(source, cc, *, nvcc=None):
+def compiled_path(source, cc, *, nvcc=None, keep_positive_variance=False):
     nvcc = nvcc or rgb_compiler()
     options = ["-std=c++17", "-O3", "--shared", "-Xcompiler", "-fPIC", "--cudart", "shared",
                "-Xlinker", "-rpath", "-Xlinker", str(Path(nvcc).parents[1] / "lib64"),
@@ -172,6 +172,8 @@ def compiled_path(source, cc, *, nvcc=None):
     if source not in ("fast_image_io", "fast_image_loss"):
         options.append("--use_fast_math")
     options.extend(_CUDA_OPTIONS[source])
+    if keep_positive_variance:
+        options.append("-DLITE_RASTER_KEEP_POSITIVE_VARIANCE")
     if cc != 89 and source in ("intersections", "fast_rgb_kernels", "rgb_px2_backward", "px2_autograd_backward"):
         options.append("-DLITE_RASTER_RGB_PORTABLE_GPU")
     if cc == 90 and source == "intersections":
